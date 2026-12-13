@@ -1,0 +1,139 @@
+# Paces the game's audio frames to real time on Android. Applied after
+# rexglue-sdk-android.patch by scripts/build-android.sh.
+# SDL asks for the whole device buffer at once (16 frames by default), and the
+# driver released one frame to the game per frame played, so the game rendered
+# 16 frames back to back. Its sound streams refill at real-time speed and ran
+# dry after the first two frames of each burst: the rest came out silent, which
+# was the crackling, and cutscenes, timed by their sound, ran slow. A pacer
+# thread now hands the played frames back one per 5.33 ms (audio_paced).
+--- a/include/rex/audio/sdl/sdl_audio_driver.h
++++ b/include/rex/audio/sdl/sdl_audio_driver.h
+@@ -11,9 +11,11 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <mutex>
+ #include <queue>
+ #include <stack>
++#include <thread>
+ 
+ #include <rex/audio/audio_driver.h>
+ #include <rex/thread.h>
+@@ -35,7 +37,14 @@
+   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
+                           int total_amount);
+ 
++  // Releases the game's audio frames at their real-time rate (audio_paced).
++  void PacerMain();
++
+   rex::thread::Semaphore* semaphore_ = nullptr;
++  std::thread pacer_;
++  std::atomic<bool> pacer_running_{false};
++  // Frames the device has played that the game may render again.
++  std::atomic<uint32_t> pacer_pending_{0};
+ 
+   SDL_AudioStream* sdl_stream_ = nullptr;
+   bool sdl_initialized_ = false;
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -80,6 +80,21 @@
+                     "frames played against real time, silence inserted for lack of frames "
+                     "(underruns) and the queue depth");
+ 
++// The device asks for its whole buffer at once (4096 samples = 16 frames by
++// default on Android). Releasing a frame to the game for each one played made
++// the game render 16 frames back to back; its sound streams refill at real-time
++// speed, so after the first two frames of each burst they had run dry and the
++// rest came out silent. Pacing hands the played frames back one per 5.33 ms,
++// as the console's audio hardware does.
++#if REX_PLATFORM_ANDROID
++constexpr bool kDefaultAudioPaced = true;
++#else
++constexpr bool kDefaultAudioPaced = false;
++#endif
++REXCVAR_DEFINE_BOOL(audio_paced, kDefaultAudioPaced, "Audio",
++                    "Let the game render audio frames at their real-time rate (one per 5.33 ms) "
++                    "instead of in bursts the size of the device buffer");
++
+ namespace rex::audio::sdl {
+ 
+ namespace {
+@@ -178,6 +193,9 @@
+     : AudioDriver(memory), semaphore_(semaphore) {}
+ 
+ SDLAudioDriver::~SDLAudioDriver() {
++  if (pacer_running_.exchange(false) && pacer_.joinable()) {
++    pacer_.join();
++  }
+   assert_true(frames_queued_.empty());
+   assert_true(frames_unused_.empty());
+ }
+@@ -271,6 +289,12 @@
+     return false;
+   }
+ 
++  if (REXCVAR_GET(audio_paced)) {
++    pacer_running_ = true;
++    pacer_ = std::thread([this] { PacerMain(); });
++  }
++  REXAPU_INFO("audio frames paced to real time: {}", REXCVAR_GET(audio_paced));
++
+   return true;
+ }
+ 
+@@ -303,7 +327,39 @@
+   }
+ }
+ 
++void SDLAudioDriver::PacerMain() {
++  using clock = std::chrono::steady_clock;
++  // One 256-sample frame at 48 kHz.
++  const auto tick = std::chrono::nanoseconds(1000000000ll * channel_samples_ / frame_frequency_);
++  auto next = clock::now();
++  while (pacer_running_.load(std::memory_order_relaxed)) {
++    next += tick;
++    std::this_thread::sleep_until(next);
++    const auto now = clock::now();
++    if (now - next > tick * 8) {
++      // Woken far too late (device paused, system busy): restart the schedule
++      // instead of releasing the missed ticks in one burst.
++      next = now;
++    }
++    uint32_t pending = pacer_pending_.load(std::memory_order_relaxed);
++    if (!pending) {
++      continue;
++    }
++    // A device clock slightly faster than this one leaves frames pending; hand
++    // back two per tick until it has caught up.
++    const uint32_t release = pending > 16 ? 2 : 1;
++    pacer_pending_.fetch_sub(release, std::memory_order_relaxed);
++    semaphore_->Release(release, nullptr);
++  }
++}
++
+ void SDLAudioDriver::Shutdown() {
++  if (pacer_running_.exchange(false) && pacer_.joinable()) {
++    pacer_.join();
++  }
++  if (const uint32_t left = pacer_pending_.exchange(0)) {
++    semaphore_->Release(left, nullptr);
++  }
+   if (sdl_stream_) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+@@ -403,8 +459,12 @@
+       driver->frames_unused_.push(buffer);
+       ++g_stats.frames;
+ 
+-      auto ret = driver->semaphore_->Release(1, nullptr);
+-      assert_true(ret);
++      if (driver->pacer_running_.load(std::memory_order_relaxed)) {
++        driver->pacer_pending_.fetch_add(1, std::memory_order_relaxed);
++      } else {
++        auto ret = driver->semaphore_->Release(1, nullptr);
++        assert_true(ret);
++      }
+       additional_amount -= len;
+     }
+   }

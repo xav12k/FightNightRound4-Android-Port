@@ -1,0 +1,17 @@
+# Fight Night Round 4 (Xbox 360, 2009, title 45410894, XDK 2.0.7776) - ReXGlue codegen manifest.
+# Starting point only: no hand-found function addresses yet. Run codegen, then add the
+# addresses it reports as missing under [entrypoint.functions].
+# Round 4's default.xex: size 16723968, SHA-1 8fcb690a3c6b3fb179f692a0a914fb6435fcc3da.
+[project]
+name = "fnc"
+sdk_version = "0.10.0"
+game_root = "../dist/game"
+
+[entrypoint]
+file_path = "../dist/game/default.xex"
+out_directory_path = "../build/generated"
+includes = []
+
+[entrypoint.functions]
+0x82B050D8 = { name = "sub_82B050D8" }   # unresolved call target from 0x82B07DE4 (found with ReXGlue v0.10.0)
+0x82222570 = { name = "sub_82222570" }   # indirect call target found by a run-time crash (first boot)

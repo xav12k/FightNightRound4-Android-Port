@@ -1,0 +1,84 @@
+// The Android app around the natively built port. The native libraries are
+// built beforehand by scripts/build-android.sh (CMake + NDK) and collected in
+// build/android/jniLibs; Gradle only packages them with the Java side.
+plugins {
+    id 'com.android.application'
+}
+
+def forkRoot = rootProject.projectDir.parentFile
+def nativeLibs = new File(forkRoot, 'build/android/jniLibs')
+// SDL's own Android activity (zlib licence), taken from the SDL checkout the
+// SDK was built with so the Java and native sides always match.
+def sdlJava = new File(forkRoot, 'build/rexglue-sdk/thirdparty/sdl3/android-project/app/src/main/java')
+
+android {
+    namespace 'io.github.fncreborn.android'
+    compileSdk 35
+    ndkPath new File(forkRoot, 'build/android/android-ndk-r27c').absolutePath
+
+    defaultConfig {
+        applicationId 'io.github.fncreborn.android'
+        minSdk 33
+        targetSdk 34
+        versionCode 110
+        versionName '1.1.0'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        // A throwaway key made by scripts/build-android.sh, so the debug APK
+        // can be installed. A release needs your own key.
+        debug {
+            storeFile new File(forkRoot, 'build/android/debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+        // Your own release key, kept outside the repository. Point
+        // FNC_SIGNING_PROPERTIES at a properties file with storeFile,
+        // storePassword, keyAlias and keyPassword. Without it the release
+        // APK is left unsigned.
+        def signingFile = System.getenv('FNC_SIGNING_PROPERTIES')
+        if (signingFile && new File(signingFile).isFile()) {
+            def props = new Properties()
+            new File(signingFile).withInputStream { props.load(it) }
+            release {
+                storeFile new File(props.getProperty('storeFile'))
+                storePassword props.getProperty('storePassword')
+                keyAlias props.getProperty('keyAlias')
+                keyPassword props.getProperty('keyPassword')
+            }
+        }
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs += sdlJava
+            jniLibs.srcDirs = [nativeLibs]
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            // The runtime loads its GPU plugin by file name from the app's
+            // native library folder, so the libraries must be unpacked there.
+            useLegacyPackaging true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signingConfigs.findByName('release')) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+}

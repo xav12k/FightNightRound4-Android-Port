@@ -1,0 +1,1987 @@
+# Android (ARM64, NDK r27c) support for the SDK. Applied last, after
+# rexglue-sdk.patch, rexglue-sdk-posix-vulkan.patch,
+# rexglue-sdk-vulkan-smart-readback.patch, rexglue-sdk-fsr1.patch and
+# rexglue-sdk-vulkan-render-passes.patch.
+# The Android platform sources (main_android, filesystem_android,
+# execinfo_android, fiber_aarch64, surface_android), several of the Android
+# branches and the custom Vulkan driver loading come from the BSD-licensed
+# Android fork of the SDK by Buku313 (github.com/Buku313/rexglue-skate3-android).
+# Also adds controller button remapping (pad_button_map) to the SDL input driver,
+# and stereo output, a buffer size setting, a statistics line and a recorder
+# (audio_dump_seconds) for audio, which Android gets with a larger buffer and
+# outside the low-latency mode by default.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f75d69d..24275b2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -139,6 +139,13 @@ if(NOT WIN32)
+ endif()
+ 
+ # Global compile options
++if(ANDROID)
++    # std::jthread and std::stop_token are part of the NDK libc++'s
++    # experimental library.
++    add_compile_options(-fexperimental-library)
++    add_link_options(-fexperimental-library)
++endif()
++
+ add_compile_options(
+     -fno-strict-aliasing
+     -ffp-model=strict
+diff --git a/include/rex/chrono/chrono.h b/include/rex/chrono/chrono.h
+index d876846..d15e667 100644
+--- a/include/rex/chrono/chrono.h
++++ b/include/rex/chrono/chrono.h
+@@ -116,8 +116,9 @@ using XSystemClock = detail::NtSystemClock<detail::Domain::Guest>;
+ 
+ namespace std::chrono {
+ 
+-#ifdef __APPLE__
+-// Apple libc++ does not expose clock_time_conversion or clock_cast.
++#if defined(__APPLE__) || defined(__ANDROID__)
++// Apple libc++ and the Android NDK libc++ do not expose clock_time_conversion
++// or clock_cast.
+ template <class, class>
+ struct clock_time_conversion {};
+ 
+diff --git a/include/rex/execinfo_android.h b/include/rex/execinfo_android.h
+new file mode 100644
+index 0000000..1dd65b6
+--- /dev/null
++++ b/include/rex/execinfo_android.h
+@@ -0,0 +1,28 @@
++/**
++ * @file        rex/execinfo_android.h
++ * @brief       <execinfo.h> stand-in for Android
++ *
++ * bionic ships no <execinfo.h>. These provide the same three entry points on
++ * top of the unwinder and dladdr, so crash reporting and heap tracing keep
++ * working unmodified.
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#pragma once
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++// Deliberately in the global namespace and with these exact signatures so that
++// existing ::backtrace() call sites need no changes.
++int backtrace(void** buffer, int size);
++char** backtrace_symbols(void* const* buffer, int size);
++void backtrace_symbols_fd(void* const* buffer, int size, int fd);
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/include/rex/main_android.h b/include/rex/main_android.h
+new file mode 100644
+index 0000000..82a47e9
+--- /dev/null
++++ b/include/rex/main_android.h
+@@ -0,0 +1,49 @@
++/**
++ * @file        rex/main_android.h
++ * @brief       Android application bootstrap and device API level query
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the root for full license text.
++ */
++
++#pragma once
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <jni.h>
++
++namespace rex {
++
++// Initializes the process-wide Android state (API level, JavaVM, application
++// context) from the main thread, then brings up the subsystems that need to
++// resolve API-level-gated libc/libandroid symbols:
++//   rex::memory::AndroidInitialize  - ASharedMemory_create (API 26+)
++//   rex::thread::AndroidInitialize  - pthread_getname_np   (API 26+)
++// Must be called before any other rex subsystem is used.
++bool InitializeAndroidAppFromMainThread(JavaVM* vm, jobject application_context);
++void ShutdownAndroidAppFromMainThread();
++
++// Device API level (android_get_device_api_level), or -1 before
++// InitializeAndroidAppFromMainThread has run.
++//
++// Callers rely on this being valid inside their own AndroidInitialize, so the
++// API level is latched first, before those are invoked.
++int GetAndroidApiLevel();
++
++// The JavaVM and the application Context passed to
++// InitializeAndroidAppFromMainThread, or null if not initialized.
++JavaVM* GetAndroidJavaVM();
++jobject GetAndroidApplicationContext();
++
++// JNIEnv for the calling thread, attaching it to the VM on first use. Threads
++// attached this way are detached by ShutdownAndroidAppFromMainThread.
++JNIEnv* GetAndroidThreadJniEnv();
++
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/include/rex/platform/dynlib.h b/include/rex/platform/dynlib.h
+index e3fc40d..fd98efc 100644
+--- a/include/rex/platform/dynlib.h
++++ b/include/rex/platform/dynlib.h
+@@ -32,6 +32,12 @@ class DynamicLibrary {
+ 
+   bool Load(const std::filesystem::path& path, SymbolResolution mode = SymbolResolution::kLazy);
+   void Close();
++  // Takes ownership of a handle obtained from the platform's own dlopen or
++  // LoadLibrary (or from a helper that wraps it).
++  void Adopt(void* handle) {
++    Close();
++    handle_ = handle;
++  }
+   explicit operator bool() const { return handle_ != nullptr; }
+ 
+   void* GetRawSymbol(const char* name) const;
+diff --git a/include/rex/string/numeric.h b/include/rex/string/numeric.h
+index 85994c7..9675532 100644
+--- a/include/rex/string/numeric.h
++++ b/include/rex/string/numeric.h
+@@ -26,7 +26,7 @@
+ #include <rex/string/utf8.h>
+ #include <rex/vec128.h>
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+ #include <locale.h>
+ #endif
+ 
+@@ -114,7 +114,7 @@ inline T ifs(const std::string_view value, bool force_hex) {
+   return result;
+ }
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+ template <typename T>
+ inline std::from_chars_result portable_float_from_chars(const char* first, const char* last,
+                                                         T& value) {
+@@ -189,7 +189,7 @@ inline T fpfs(const std::string_view value, bool force_hex) {
+     }
+     std::memcpy(&result, &pun, sizeof(PUN));
+   } else {
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+     auto [p, error] = portable_float_from_chars(range.data(), range.data() + range.size(), result);
+ #else
+     auto [p, error] = std::from_chars(range.data(), range.data() + range.size(), result,
+@@ -316,7 +316,7 @@ inline vec128_t from_string<vec128_t>(const std::string_view value, bool force_h
+         assert_always();
+         return vec128_t();
+       }
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+       auto result = detail::portable_float_from_chars(p, end, v.f32[i]);
+ #else
+       auto result = std::from_chars(p, end, v.f32[i], std::chars_format::general);
+diff --git a/include/rex/system/xmemory.h b/include/rex/system/xmemory.h
+index 0c39a42..0f4c25c 100644
+--- a/include/rex/system/xmemory.h
++++ b/include/rex/system/xmemory.h
+@@ -558,7 +558,7 @@ class Memory {
+   bool HasAnyFunctionTable() const;
+ 
+  private:
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+   int MapViewsMac();
+ #endif
+   int MapViews(uint8_t* mapping_base);
+diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
+index 352af67..1a5131f 100644
+--- a/include/rex/thread/fiber.h
++++ b/include/rex/thread/fiber.h
+@@ -14,7 +14,13 @@
+ #include <rex/platform.h>
+ #include <cstddef>
+ 
+-#if REX_PLATFORM_LINUX || REX_PLATFORM_MAC
++#if REX_PLATFORM_ANDROID
++// Bionic does not implement the *context() functions, so Android uses its own
++// AArch64 context switch (fiber_aarch64.cpp / fiber_aarch64.S). Tested before
++// the Linux branch, which Android also satisfies.
++#include <cstdint>
++#include <vector>
++#elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+ #if REX_PLATFORM_MAC && !defined(_XOPEN_SOURCE)
+ // Darwin hides the deprecated ucontext APIs unless _XOPEN_SOURCE is defined
+ // before including <ucontext.h>.
+@@ -56,6 +62,17 @@ struct Fiber {
+ #if REX_PLATFORM_WIN32
+   void* handle_ = nullptr;
+   bool is_thread_fiber_ = false;
++#elif REX_PLATFORM_ANDROID
++  // Stack pointer of the suspended context, as produced by
++  // rex_fiber_make_context / rex_fiber_switch. Null while this fiber is the
++  // one currently running on its thread.
++  void* sp_ = nullptr;
++  std::vector<uint8_t> stack_;
++  void (*entry_)(void*) = nullptr;
++  void* arg_ = nullptr;
++  bool is_thread_fiber_ = false;
++
++  static void Trampoline();
+ #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
+   ucontext_t context_{};
+   std::vector<uint8_t> stack_;
+diff --git a/include/rex/ui/surface_android.h b/include/rex/ui/surface_android.h
+new file mode 100644
+index 0000000..99f6660
+--- /dev/null
++++ b/include/rex/ui/surface_android.h
+@@ -0,0 +1,48 @@
++#pragma once
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2021 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#include <rex/platform.h>
++#include <rex/ui/surface.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <android/native_window.h>
++
++namespace rex {
++namespace ui {
++
++// Presentation target backed by an ANativeWindow, as obtained from a
++// SurfaceHolder / NativeActivity. Consumed by the Vulkan presenter to build a
++// VkAndroidSurfaceKHR - see VulkanPresenter::ConnectPaintingToSurfaceFromUIThread.
++//
++// Does not own the window: the Android framework destroys it on
++// surfaceDestroyed, which must happen only after painting has been
++// disconnected.
++class AndroidNativeWindowSurface final : public Surface {
++ public:
++  explicit AndroidNativeWindowSurface(ANativeWindow* window) : window_(window) {}
++
++  TypeIndex GetType() const override { return kTypeIndex_AndroidNativeWindow; }
++
++  ANativeWindow* window() const { return window_; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
++
++ private:
++  ANativeWindow* window_;
++};
++
++}  // namespace ui
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/include/rex/ui/windowed_app.h b/include/rex/ui/windowed_app.h
+index 50638d6..e620348 100644
+--- a/include/rex/ui/windowed_app.h
++++ b/include/rex/ui/windowed_app.h
+@@ -24,10 +24,10 @@
+ #include <rex/platform.h>
+ #include <rex/ui/windowed_app_context.h>
+ 
+-#if REX_PLATFORM_ANDROID
+-// Multiple apps in a single library instead of separate executables.
+-#define XE_UI_WINDOWED_APPS_IN_LIBRARY 1
+-#endif
++// Xenia built several apps into one Android library and chose between them at
++// run time. A ReXGlue port is a single app per library, and on Android SDL
++// supplies main() through SDL_main.h, so the separate-executable path is used
++// there too. Define XE_UI_WINDOWED_APPS_IN_LIBRARY externally to opt back in.
+ 
+ namespace rex {
+ namespace ui {
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..687c03d 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -11,7 +11,11 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <string>
+ 
+ #include <rex/assert.h>
+ #include <rex/audio/conversion.h>
+@@ -22,12 +26,154 @@
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
++#include <rex/platform.h>
+ #include <SDL3/SDL.h>
+ 
+ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+ 
++// As in the Android fork of the SDK by Buku313: a phone or handheld is opened
++// in stereo, so the 5.1 fold is this driver's own. Asked for 6 channels,
++// Android opens a 5.1 device on stereo speakers and the system's downmix
++// takes over.
++#if REX_PLATFORM_ANDROID
++constexpr bool kDefaultAudioStats = true;
++constexpr int32_t kDefaultAudioChannels = 2;
++// SDL opens Android's audio (AAudio) in low-latency mode with 20 ms
++// callbacks. In that mode a callback that comes late is an audible gap, and
++// with the game's threads keeping every core busy they come late all the
++// time: the sound turns rough although every frame handed over is intact. A
++// larger buffer in the normal mode trades a few tens of milliseconds of delay
++// for sound that survives that.
++constexpr int32_t kDefaultAudioSampleFrames = 2048;
++constexpr bool kDefaultAudioLowLatency = false;
++#else
++constexpr bool kDefaultAudioStats = false;
++constexpr int32_t kDefaultAudioChannels = 0;
++constexpr int32_t kDefaultAudioSampleFrames = 0;
++constexpr bool kDefaultAudioLowLatency = true;
++#endif
++
++REXCVAR_DEFINE_BOOL(audio_low_latency, kDefaultAudioLowLatency, "Audio",
++                    "Android: open the audio device in the system's low-latency mode. Less "
++                    "delay, but rough sound when the CPU is busy.");
++
++REXCVAR_DEFINE_INT32(audio_device_channels, kDefaultAudioChannels, "Audio",
++                     "Channel count to open the audio device with (0 = ask the device, "
++                     "2 = force stereo and fold 5.1 down here, 6 = force 5.1)")
++    .range(0, 6);
++
++REXCVAR_DEFINE_INT32(audio_device_sample_frames, kDefaultAudioSampleFrames, "Audio",
++                     "Requested audio device buffer size in sample frames (0 = backend default). "
++                     "Larger values (1024, 2048) add latency but tolerate scheduling hiccups "
++                     "better; try them against crackling.")
++    .range(0, 8192);
++
++REXCVAR_DEFINE_INT32(audio_dump_seconds, 0, "Audio",
++                     "Write this many seconds of the audio handed to the device, starting at "
++                     "the first sound, to audio_dump.wav (32-bit float) next to the settings "
++                     "file. For reports of distorted sound: shows whether it is already wrong "
++                     "here or only after the system gets it.")
++    .range(0, 600);
++
++REXCVAR_DEFINE_BOOL(audio_stats, kDefaultAudioStats, "Audio",
++                    "Log an audio line every 5 seconds: device callbacks and their longest gap, "
++                    "frames played against real time, silence inserted for lack of frames "
++                    "(underruns) and the queue depth");
++
+ namespace rex::audio::sdl {
+ 
++namespace {
++// For audio_stats. Only touched from SDL's audio thread.
++struct AudioStats {
++  uint64_t window_start_ns = 0;
++  uint64_t last_callback_ns = 0;
++  uint64_t max_gap_ns = 0;
++  uint32_t callbacks = 0;
++  uint32_t frames = 0;
++  uint32_t silence = 0;
++  size_t queue_min = SIZE_MAX;
++  size_t queue_max = 0;
++};
++AudioStats g_stats;
++
++// For audio_dump_seconds. Only touched from SDL's audio thread.
++struct AudioDump {
++  std::FILE* file = nullptr;
++  uint64_t samples_left = 0;  // across channels
++  uint32_t data_bytes = 0;
++  bool finished = false;
++};
++AudioDump g_dump;
++
++void DumpWriteHeader(std::FILE* file, uint32_t channels, uint32_t frequency, uint32_t data_bytes) {
++  auto put32 = [file](uint32_t value) { std::fwrite(&value, 4, 1, file); };
++  auto put16 = [file](uint16_t value) { std::fwrite(&value, 2, 1, file); };
++  std::fseek(file, 0, SEEK_SET);
++  std::fwrite("RIFF", 4, 1, file);
++  put32(36 + data_bytes);
++  std::fwrite("WAVEfmt ", 8, 1, file);
++  put32(16);
++  put16(3);  // IEEE float
++  put16(uint16_t(channels));
++  put32(frequency);
++  put32(frequency * channels * 4);
++  put16(uint16_t(channels * 4));
++  put16(32);
++  std::fwrite("data", 4, 1, file);
++  put32(data_bytes);
++}
++
++// `data` is one frame as it goes to the device (interleaved float).
++void DumpFrame(const float* data, int sample_count, uint32_t channels, uint32_t frequency) {
++  if (g_dump.finished) {
++    return;
++  }
++  if (!g_dump.file) {
++    int32_t seconds = REXCVAR_GET(audio_dump_seconds);
++    if (seconds <= 0) {
++      g_dump.finished = true;
++      return;
++    }
++    // Nothing until the first sound, so the recording is not startup silence.
++    bool silent = true;
++    for (int i = 0; i < sample_count && silent; ++i) {
++      silent = data[i] == 0.0f;
++    }
++    if (silent) {
++      return;
++    }
++    const char* home = std::getenv("FNC_HOME");
++    std::string path = std::string(home ? home : ".") + "/audio_dump.wav";
++    g_dump.file = std::fopen(path.c_str(), "wb");
++    if (!g_dump.file) {
++      REXAPU_WARN("audio_dump_seconds: could not create {}", path);
++      g_dump.finished = true;
++      return;
++    }
++    g_dump.samples_left = uint64_t(seconds) * frequency * channels;
++    DumpWriteHeader(g_dump.file, channels, frequency, 0);
++    REXAPU_INFO("audio_dump_seconds: recording {} s to {}", seconds, path);
++  }
++  uint64_t count = std::min<uint64_t>(uint64_t(sample_count), g_dump.samples_left);
++  std::fwrite(data, sizeof(float), size_t(count), g_dump.file);
++  g_dump.data_bytes += uint32_t(count * sizeof(float));
++  g_dump.samples_left -= count;
++  if (!g_dump.samples_left) {
++    DumpWriteHeader(g_dump.file, channels, frequency, g_dump.data_bytes);
++    std::fclose(g_dump.file);
++    g_dump.file = nullptr;
++    g_dump.finished = true;
++    REXAPU_INFO("audio_dump_seconds: recording finished");
++  }
++}
++
++uint64_t NowNs() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++}  // namespace
++
+ SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
+     : AudioDriver(memory), semaphore_(semaphore) {}
+ 
+@@ -43,6 +189,15 @@ bool SDLAudioDriver::Initialize() {
+   // Set app name for audio device identification
+   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");
+ 
++#if REX_PLATFORM_ANDROID
++  SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, REXCVAR_GET(audio_low_latency) ? "1" : "0");
++#endif
++  int32_t requested_sample_frames = REXCVAR_GET(audio_device_sample_frames);
++  if (requested_sample_frames > 0) {
++    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES,
++                std::to_string(requested_sample_frames).c_str());
++  }
++
+   if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+     REXAPU_ERROR("SDL_InitSubSystem(SDL_INIT_AUDIO) failed: {}", SDL_GetError());
+     return false;
+@@ -53,8 +208,13 @@ bool SDLAudioDriver::Initialize() {
+   SDL_AudioSpec obtained_spec = {};
+   desired_spec.freq = frame_frequency_;
+   desired_spec.format = SDL_AUDIO_F32LE;
+-  desired_spec.channels = frame_channels_;
+-  sdl_device_channels_ = frame_channels_;
++  // 0 asks the device; 2 or 6 pins it.
++  const int32_t forced_channels = REXCVAR_GET(audio_device_channels);
++  const uint8_t initial_channels = (forced_channels == 2 || forced_channels == 6)
++                                       ? static_cast<uint8_t>(forced_channels)
++                                       : static_cast<uint8_t>(frame_channels_);
++  desired_spec.channels = initial_channels;
++  sdl_device_channels_ = initial_channels;
+   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
+                                           SDLCallback, this);
+   if (!sdl_stream_) {
+@@ -75,7 +235,7 @@ bool SDLAudioDriver::Initialize() {
+ 
+   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
+   // Handing it a 6ch stream instead would use SDL's own downmix.
+-  if (obtained_spec.channels <= 2) {
++  if (obtained_spec.channels <= 2 && sdl_device_channels_ != 2) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+     desired_spec.channels = 2;
+@@ -97,9 +257,14 @@ bool SDLAudioDriver::Initialize() {
+   // first thing worth knowing when a report says the balance is wrong on one
+   // speaker setup and right on another.
+   const char* device_name = SDL_GetAudioDeviceName(sdl_device);
+-  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
++  int device_sample_frames = 0;
++  SDL_AudioSpec active_spec = {};
++  SDL_GetAudioDeviceFormat(sdl_device, &active_spec, &device_sample_frames);
++  REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch; buffer {} "
++              "frames; low latency {}",
+               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+-              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
++              static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_),
++              device_sample_frames, REXCVAR_GET(audio_low_latency));
+ 
+   if (!SDL_ResumeAudioDevice(sdl_device)) {
+     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
+@@ -178,6 +343,22 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+   const StereoFold fold = GetStereoFold();
+   const SurroundMix mix = GetSurroundMix();
+   const float gain = GetOutputGain();
++  const bool stats_enabled = REXCVAR_GET(audio_stats);
++  if (stats_enabled) {
++    const uint64_t now_ns = NowNs();
++    if (!g_stats.window_start_ns) {
++      g_stats.window_start_ns = now_ns;
++    }
++    if (g_stats.last_callback_ns) {
++      g_stats.max_gap_ns = std::max(g_stats.max_gap_ns, now_ns - g_stats.last_callback_ns);
++    }
++    g_stats.last_callback_ns = now_ns;
++    ++g_stats.callbacks;
++    std::unique_lock<std::mutex> guard(driver->frames_mutex_);
++    const size_t depth = driver->frames_queued_.size();
++    g_stats.queue_min = std::min(g_stats.queue_min, depth);
++    g_stats.queue_max = std::max(g_stats.queue_max, depth);
++  }
+   while (additional_amount > 0) {
+     static uint32_t sdl_callback_count = 0;
+     std::unique_lock<std::mutex> guard(driver->frames_mutex_);
+@@ -187,6 +368,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+         sdl_callback_count++;
+       }
+       std::memset(data, 0, len);
++      ++g_stats.silence;
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
+         break;
+@@ -212,12 +394,14 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+             break;
+         }
+       }
++      DumpFrame(data, sample_count, driver->sdl_device_channels_, frame_frequency_);
+       if (!SDL_PutAudioStreamData(stream, data, len)) {
+         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
+         driver->frames_unused_.push(buffer);
+         break;
+       }
+       driver->frames_unused_.push(buffer);
++      ++g_stats.frames;
+ 
+       auto ret = driver->semaphore_->Release(1, nullptr);
+       assert_true(ret);
+@@ -225,6 +409,24 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+     }
+   }
+   SDL_stack_free(data);
++
++  if (stats_enabled) {
++    const uint64_t now_ns = NowNs();
++    const uint64_t window_ns = now_ns - g_stats.window_start_ns;
++    if (window_ns >= 5000000000ull) {
++      const double seconds = double(window_ns) / 1e9;
++      REXAPU_INFO(
++          "audio stats: {:.1f} s, {} callbacks (longest gap {} ms), {:.1f} frames/s played "
++          "(real time is {:.1f}), {} silent frames inserted, queue {}-{} frames",
++          seconds, g_stats.callbacks, g_stats.max_gap_ns / 1000000ull,
++          double(g_stats.frames) / seconds, double(frame_frequency_) / double(channel_samples_),
++          g_stats.silence, g_stats.queue_min == SIZE_MAX ? 0 : g_stats.queue_min,
++          g_stats.queue_max);
++      g_stats = AudioStats{};
++      g_stats.window_start_ns = now_ns;
++      g_stats.last_callback_ns = now_ns;
++    }
++  }
+ }
+ 
+ }  // namespace rex::audio::sdl
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 1ddafd0..76b949b 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -63,7 +63,6 @@ elseif(UNIX)
+         dynlib_posix.cpp
+         exception_handler_posix.cpp
+         filesystem_posix.cpp
+-        fiber_posix.cpp
+         mapped_memory_posix.cpp
+         math_gcc.cpp
+         memory_posix.cpp
+@@ -74,6 +73,16 @@ elseif(UNIX)
+         system_posix.cpp
+         threading_posix.cpp
+     )
++    if(ANDROID)
++        # Bionic has no ucontext, so fibers switch stacks with an AArch64
++        # routine; jthread and stop_token are still experimental in the NDK.
++        enable_language(ASM)
++        target_sources(rexcore PRIVATE fiber_aarch64.cpp fiber_aarch64.S main_android.cpp
++            filesystem_android.cpp execinfo_android.cpp)
++        target_compile_definitions(rexcore PRIVATE _LIBCPP_ENABLE_EXPERIMENTAL)
++    else()
++        target_sources(rexcore PRIVATE fiber_posix.cpp)
++    endif()
+ endif()
+ 
+ # Xenos data-format layer (stateless; headers under include/rex/graphics/).
+@@ -100,6 +109,8 @@ target_include_directories(rexcore PRIVATE
+ 
+ if(APPLE)
+     target_link_libraries(rexcore PRIVATE pthread)
++elseif(ANDROID)
++    target_link_libraries(rexcore PRIVATE dl android log)
+ elseif(UNIX)
+     target_link_libraries(rexcore PRIVATE pthread rt dl)
+ endif()
+diff --git a/src/core/execinfo_android.cpp b/src/core/execinfo_android.cpp
+new file mode 100644
+index 0000000..ad0bd68
+--- /dev/null
++++ b/src/core/execinfo_android.cpp
+@@ -0,0 +1,143 @@
++/**
++ * @file        rex/core/execinfo_android.cpp
++ * @brief       <execinfo.h> stand-in for Android
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the project root for full license text.
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <rex/execinfo_android.h>
++
++#include <dlfcn.h>
++#include <unwind.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unistd.h>
++
++namespace {
++
++struct BacktraceState {
++  void** current;
++  void** end;
++};
++
++_Unwind_Reason_Code UnwindCallback(_Unwind_Context* context, void* arg) {
++  auto* state = static_cast<BacktraceState*>(arg);
++  const uintptr_t pc = _Unwind_GetIP(context);
++  if (!pc) {
++    return _URC_NO_REASON;
++  }
++  if (state->current == state->end) {
++    return _URC_END_OF_STACK;
++  }
++  *state->current++ = reinterpret_cast<void*>(pc);
++  return _URC_NO_REASON;
++}
++
++// "<binary>(<symbol>+0x<offset>) [0x<address>]", matching glibc closely enough
++// for the existing log formatting.
++int FormatFrame(char* out, size_t out_size, void* address) {
++  Dl_info info;
++  if (dladdr(address, &info) && info.dli_fname) {
++    if (info.dli_sname) {
++      const uintptr_t offset = reinterpret_cast<uintptr_t>(address) -
++                               reinterpret_cast<uintptr_t>(info.dli_saddr);
++      return snprintf(out, out_size, "%s(%s+0x%zx) [%p]", info.dli_fname, info.dli_sname,
++                      size_t(offset), address);
++    }
++    return snprintf(out, out_size, "%s(+0x%zx) [%p]", info.dli_fname,
++                    size_t(reinterpret_cast<uintptr_t>(address) -
++                           reinterpret_cast<uintptr_t>(info.dli_fbase)),
++                    address);
++  }
++  return snprintf(out, out_size, "[%p]", address);
++}
++
++}  // namespace
++
++int backtrace(void** buffer, int size) {
++  if (!buffer || size <= 0) {
++    return 0;
++  }
++  BacktraceState state{buffer, buffer + size};
++  _Unwind_Backtrace(&UnwindCallback, &state);
++  return int(state.current - buffer);
++}
++
++char** backtrace_symbols(void* const* buffer, int size) {
++  if (!buffer || size <= 0) {
++    return nullptr;
++  }
++  // Single allocation: the char* table followed by the strings, so the caller
++  // frees it with one free() exactly as with glibc.
++  constexpr size_t kMaxFrameText = 512;
++  const size_t table_bytes = size_t(size) * sizeof(char*);
++  char* block = static_cast<char*>(malloc(table_bytes + size_t(size) * kMaxFrameText));
++  if (!block) {
++    return nullptr;
++  }
++  auto** table = reinterpret_cast<char**>(block);
++  char* text = block + table_bytes;
++  for (int i = 0; i < size; ++i) {
++    table[i] = text;
++    const int written = FormatFrame(text, kMaxFrameText, buffer[i]);
++    text += (written > 0 && size_t(written) < kMaxFrameText) ? size_t(written) + 1 : kMaxFrameText;
++  }
++  return table;
++}
++
++void backtrace_symbols_fd(void* const* buffer, int size, int fd) {
++  if (!buffer || size <= 0) {
++    return;
++  }
++  // Async-signal-safe: formats into a stack buffer, never allocates.
++  //
++  // The whole trace goes out in as few write() calls as possible. One write per
++  // frame lets concurrent threads interleave line-by-line, which is exactly
++  // what happens when the hang watchdog dumps every thread at once and makes
++  // the resulting report unreadable.
++  constexpr size_t kChunk = 8192;
++  char chunk[kChunk];
++  size_t used = 0;
++  char line[512];
++
++  for (int i = 0; i < size; ++i) {
++    int written = FormatFrame(line, sizeof(line) - 1, buffer[i]);
++    if (written < 0) {
++      continue;
++    }
++    if (size_t(written) >= sizeof(line) - 1) {
++      written = int(sizeof(line) - 2);
++    }
++    line[written] = '\n';
++    const size_t line_len = size_t(written) + 1;
++
++    if (used + line_len > kChunk) {
++      ssize_t ignored = write(fd, chunk, used);
++      (void)ignored;
++      used = 0;
++    }
++    if (line_len > kChunk) {
++      ssize_t ignored = write(fd, line, line_len);
++      (void)ignored;
++      continue;
++    }
++    memcpy(chunk + used, line, line_len);
++    used += line_len;
++  }
++  if (used) {
++    ssize_t ignored = write(fd, chunk, used);
++    (void)ignored;
++  }
++}
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/core/fiber_aarch64.S b/src/core/fiber_aarch64.S
+new file mode 100644
+index 0000000..218d1b8
+--- /dev/null
++++ b/src/core/fiber_aarch64.S
+@@ -0,0 +1,139 @@
++/**
++ * @file        rex/core/fiber_aarch64.S
++ * @brief       AArch64 cooperative context switch for rex::thread::Fiber
++ *
++ * Neither bionic nor the iOS SDK provides makecontext()/swapcontext(), so the
++ * POSIX fiber backend cannot be used on Android or iOS. This provides the two
++ * primitives fiber_aarch64.cpp builds on.
++ *
++ * Assembles for both ELF (Android) and Mach-O (iOS): Apple's assembler needs
++ * underscore-prefixed symbols, .p2align, and has no .type/.size directives.
++ *
++ * Saves exactly the AAPCS64 callee-saved state: x19-x28, x29 (FP), x30 (LR)
++ * and the low 64 bits of v8-v15. Caller-saved registers are, by definition,
++ * already dead across the call. 160-byte frame, 16-byte aligned.
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ * @license     BSD 3-Clause License
++ */
++
++#if defined(__aarch64__)
++
++#define FRAME_SIZE 160
++
++// NOTE: no preprocessor macros for the symbol boilerplate. On AArch64 ';' is a
++// comment character, not a statement separator, so a one-line macro silently
++// discards everything after the first directive - the symbol ends up declared
++// but never defined.
++
++#if defined(__APPLE__)
++    .section __TEXT,__text,regular,pure_instructions
++#else
++    .text
++#endif
++
++/**
++ * void rex_fiber_switch(void** from_sp, void* to_sp);
++ *   x0 = where to store the outgoing stack pointer
++ *   x1 = stack pointer to resume
++ *
++ * Returns to whatever pushed to_sp - either a previous rex_fiber_switch, or
++ * rex_fiber_make_context for a fiber being entered the first time.
++ */
++#if defined(__APPLE__)
++    .globl _rex_fiber_switch
++    .private_extern _rex_fiber_switch
++    .p2align 4
++_rex_fiber_switch:
++#else
++    .global rex_fiber_switch
++    .hidden rex_fiber_switch
++    .type rex_fiber_switch, %function
++    .balign 16
++rex_fiber_switch:
++#endif
++    .cfi_startproc
++    sub     sp,  sp,  #FRAME_SIZE
++    .cfi_def_cfa_offset FRAME_SIZE
++    stp     x19, x20, [sp, #0]
++    stp     x21, x22, [sp, #16]
++    stp     x23, x24, [sp, #32]
++    stp     x25, x26, [sp, #48]
++    stp     x27, x28, [sp, #64]
++    stp     x29, x30, [sp, #80]
++    .cfi_rel_offset x29, 80
++    .cfi_rel_offset x30, 88
++    stp     d8,  d9,  [sp, #96]
++    stp     d10, d11, [sp, #112]
++    stp     d12, d13, [sp, #128]
++    stp     d14, d15, [sp, #144]
++
++    mov     x2,  sp
++    str     x2,  [x0]           // *from_sp = sp
++    mov     sp,  x1             // switch stacks
++
++    ldp     x19, x20, [sp, #0]
++    ldp     x21, x22, [sp, #16]
++    ldp     x23, x24, [sp, #32]
++    ldp     x25, x26, [sp, #48]
++    ldp     x27, x28, [sp, #64]
++    ldp     x29, x30, [sp, #80]
++    ldp     d8,  d9,  [sp, #96]
++    ldp     d10, d11, [sp, #112]
++    ldp     d12, d13, [sp, #128]
++    ldp     d14, d15, [sp, #144]
++    add     sp,  sp,  #FRAME_SIZE
++    .cfi_def_cfa_offset 0
++    ret
++    .cfi_endproc
++#if !defined(__APPLE__)
++    .size rex_fiber_switch, .-rex_fiber_switch
++#endif
++
++/**
++ * void* rex_fiber_make_context(void* stack_top, void (*entry)(void));
++ *   x0 = highest address of the fiber's stack (will be 16-byte aligned down)
++ *   x1 = entry point, called with a null frame pointer and never returned to
++ *
++ * Returns the stack pointer to hand to rex_fiber_switch's to_sp. The first
++ * switch into it pops this frame and 'ret's straight into entry.
++ */
++#if defined(__APPLE__)
++    .globl _rex_fiber_make_context
++    .private_extern _rex_fiber_make_context
++    .p2align 4
++_rex_fiber_make_context:
++#else
++    .global rex_fiber_make_context
++    .hidden rex_fiber_make_context
++    .type rex_fiber_make_context, %function
++    .balign 16
++rex_fiber_make_context:
++#endif
++    .cfi_startproc
++    and     x0,  x0,  #~15      // AAPCS64 requires 16-byte SP alignment
++    sub     x0,  x0,  #FRAME_SIZE
++    stp     xzr, xzr, [x0, #0]
++    stp     xzr, xzr, [x0, #16]
++    stp     xzr, xzr, [x0, #32]
++    stp     xzr, xzr, [x0, #48]
++    stp     xzr, xzr, [x0, #64]
++    // x29 = 0 terminates any stack walk at the fiber entry; x30 = entry, so
++    // the 'ret' at the end of rex_fiber_switch lands on it.
++    stp     xzr, x1,  [x0, #80]
++    stp     d8,  d9,  [x0, #96]     // contents irrelevant, entry clobbers them
++    stp     d10, d11, [x0, #112]
++    stp     d12, d13, [x0, #128]
++    stp     d14, d15, [x0, #144]
++    ret
++    .cfi_endproc
++#if !defined(__APPLE__)
++    .size rex_fiber_make_context, .-rex_fiber_make_context
++#endif
++
++#if !defined(__APPLE__)
++// Never need an executable stack for this object. Mach-O has no equivalent.
++.section .note.GNU-stack,"",%progbits
++#endif
++
++#endif  // __aarch64__
+diff --git a/src/core/fiber_aarch64.cpp b/src/core/fiber_aarch64.cpp
+new file mode 100644
+index 0000000..5e928dc
+--- /dev/null
++++ b/src/core/fiber_aarch64.cpp
+@@ -0,0 +1,86 @@
++/**
++ * @file        rex/core/fiber_aarch64.cpp
++ * @brief       AArch64 backend for rex::thread::Fiber (Android and iOS)
++ *
++ * Bionic declares <ucontext.h> but implements none of getcontext/setcontext/
++ * makecontext/swapcontext, and the iOS SDK does not provide them at all, so
++ * fiber_posix.cpp cannot be used on either. This backend keeps the same
++ * semantics on top of the AArch64 primitives in fiber_aarch64.S.
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the root for full license text.
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID || REX_PLATFORM_IOS
++
++#include <rex/thread/fiber.h>
++
++#include <cassert>
++
++extern "C" {
++void rex_fiber_switch(void** from_sp, void* to_sp);
++void* rex_fiber_make_context(void* stack_top, void (*entry)(void));
++}
++
++namespace rex::thread {
++
++thread_local Fiber* Fiber::tls_current_ = nullptr;
++
++Fiber* Fiber::ConvertCurrentThread() {
++  auto* f = new Fiber();
++  // sp_ is filled in by the first SwitchTo away from this fiber; until then
++  // there is nothing to resume, because we are already running on it.
++  f->sp_ = nullptr;
++  f->is_thread_fiber_ = true;
++  tls_current_ = f;
++  return f;
++}
++
++Fiber* Fiber::Create(size_t stack_size, void (*entry)(void*), void* arg) {
++  auto* f = new Fiber();
++  f->entry_ = entry;
++  f->arg_ = arg;
++  f->stack_.resize(stack_size);
++  // Stacks grow down, so the context starts at the top of the buffer.
++  f->sp_ = rex_fiber_make_context(f->stack_.data() + f->stack_.size(), &Fiber::Trampoline);
++  return f;
++}
++
++/*static*/ void Fiber::Trampoline() {
++  // tls_current_ was updated by SwitchTo before the switch landed here, which
++  // is why entry_/arg_ need no pointer splitting through the asm.
++  Fiber* f = tls_current_;
++  f->entry_(f->arg_);
++  // entry_ is not expected to return; there is no fiber to fall back to.
++  assert(false && "fiber entry point returned");
++  for (;;) {
++  }
++}
++
++void Fiber::SwitchTo(Fiber* target) {
++  Fiber* from = tls_current_;
++  if (from == target) {
++    return;
++  }
++  tls_current_ = target;
++  rex_fiber_switch(&from->sp_, target->sp_);
++}
++
++void Fiber::Destroy() {
++  if (is_thread_fiber_) {
++    tls_current_ = nullptr;
++  } else {
++    assert(this != tls_current_ && "Destroy called on the currently running fiber");
++  }
++  // stack_ is freed by the vector destructor.
++  delete this;
++}
++
++}  // namespace rex::thread
++
++#endif  // REX_PLATFORM_ANDROID || REX_PLATFORM_IOS
+diff --git a/src/core/filesystem_android.cpp b/src/core/filesystem_android.cpp
+new file mode 100644
+index 0000000..0664c81
+--- /dev/null
++++ b/src/core/filesystem_android.cpp
+@@ -0,0 +1,152 @@
++/**
++ * @file        rex/core/filesystem_android.cpp
++ * @brief       Android content:// URI support
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the root for full license text.
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <rex/filesystem.h>
++
++#include <jni.h>
++
++#include <string>
++
++#include <rex/logging.h>
++#include <rex/main_android.h>
++
++namespace rex {
++namespace filesystem {
++
++void AndroidInitialize() {}
++void AndroidShutdown() {}
++
++bool IsAndroidContentUri(const std::string_view source) {
++  // Scheme comparison is case-insensitive per RFC 3986, and Android's own
++  // ContentResolver accepts any casing.
++  constexpr std::string_view kScheme = "content://";
++  if (source.size() < kScheme.size()) {
++    return false;
++  }
++  for (size_t i = 0; i < kScheme.size(); ++i) {
++    char c = source[i];
++    if (c >= 'A' && c <= 'Z') {
++      c = char(c - 'A' + 'a');
++    }
++    if (c != kScheme[i]) {
++      return false;
++    }
++  }
++  return true;
++}
++
++namespace {
++
++// Drops a pending Java exception, logging it, and reports whether there was one.
++bool ClearJavaException(JNIEnv* env, const char* what) {
++  if (!env->ExceptionCheck()) {
++    return false;
++  }
++  env->ExceptionDescribe();
++  env->ExceptionClear();
++  REXFS_ERROR("OpenAndroidContentFileDescriptor: {} threw", what);
++  return true;
++}
++
++// fopen-style modes ("rb", "r+", "wb") to ParcelFileDescriptor's ("r", "rw", "w").
++const char* ContentResolverMode(const char* mode) {
++  if (!mode) {
++    return "r";
++  }
++  const std::string_view m(mode);
++  const bool reads = m.find('r') != std::string_view::npos || m.find('+') != std::string_view::npos;
++  const bool writes = m.find('w') != std::string_view::npos ||
++                      m.find('a') != std::string_view::npos ||
++                      m.find('+') != std::string_view::npos;
++  if (reads && writes) {
++    return "rw";
++  }
++  return writes ? "w" : "r";
++}
++
++}  // namespace
++
++int OpenAndroidContentFileDescriptor(const std::string_view uri, const char* mode) {
++  // A JNI round trip through ContentResolver.openFileDescriptor(Uri.parse(uri),
++  // mode) followed by ParcelFileDescriptor.detachFd(), which hands ownership
++  // of the descriptor to this side. The Storage Access Framework picker in the
++  // activity returns exactly these URIs for a disc image or title update the
++  // player chose, and a detached descriptor stays valid for the life of the
++  // process - long enough to be read through /proc/self/fd/<n> by code that
++  // only understands paths.
++  JNIEnv* env = GetAndroidThreadJniEnv();
++  jobject context = GetAndroidApplicationContext();
++  if (!env || !context) {
++    REXFS_ERROR("OpenAndroidContentFileDescriptor({}): no JNI environment or application context",
++                uri);
++    return -1;
++  }
++
++  jclass uri_class = env->FindClass("android/net/Uri");
++  if (ClearJavaException(env, "FindClass(android.net.Uri)") || !uri_class) {
++    return -1;
++  }
++  jmethodID parse = env->GetStaticMethodID(uri_class, "parse", "(Ljava/lang/String;)Landroid/net/Uri;");
++  jstring java_uri = env->NewStringUTF(std::string(uri).c_str());
++  jobject uri_object = env->CallStaticObjectMethod(uri_class, parse, java_uri);
++  env->DeleteLocalRef(java_uri);
++  env->DeleteLocalRef(uri_class);
++  if (ClearJavaException(env, "Uri.parse") || !uri_object) {
++    return -1;
++  }
++
++  jclass context_class = env->GetObjectClass(context);
++  jmethodID get_resolver = env->GetMethodID(context_class, "getContentResolver",
++                                            "()Landroid/content/ContentResolver;");
++  jobject resolver = env->CallObjectMethod(context, get_resolver);
++  env->DeleteLocalRef(context_class);
++  if (ClearJavaException(env, "Context.getContentResolver") || !resolver) {
++    env->DeleteLocalRef(uri_object);
++    return -1;
++  }
++
++  jclass resolver_class = env->GetObjectClass(resolver);
++  jmethodID open_fd = env->GetMethodID(
++      resolver_class, "openFileDescriptor",
++      "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;");
++  jstring java_mode = env->NewStringUTF(ContentResolverMode(mode));
++  jobject pfd = env->CallObjectMethod(resolver, open_fd, uri_object, java_mode);
++  env->DeleteLocalRef(java_mode);
++  env->DeleteLocalRef(resolver_class);
++  env->DeleteLocalRef(resolver);
++  env->DeleteLocalRef(uri_object);
++  if (ClearJavaException(env, "ContentResolver.openFileDescriptor") || !pfd) {
++    REXFS_ERROR("OpenAndroidContentFileDescriptor({}, {}): the provider returned nothing", uri,
++                mode ? mode : "(null)");
++    return -1;
++  }
++
++  jclass pfd_class = env->GetObjectClass(pfd);
++  jmethodID detach_fd = env->GetMethodID(pfd_class, "detachFd", "()I");
++  const jint fd = env->CallIntMethod(pfd, detach_fd);
++  env->DeleteLocalRef(pfd_class);
++  env->DeleteLocalRef(pfd);
++  if (ClearJavaException(env, "ParcelFileDescriptor.detachFd")) {
++    return -1;
++  }
++  REXFS_INFO("OpenAndroidContentFileDescriptor({}, {}) -> fd {}", uri, ContentResolverMode(mode),
++             int(fd));
++  return int(fd);
++}
++
++}  // namespace filesystem
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index 1645848..acc6d5f 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -27,6 +27,10 @@
+ #include <rex/platform.h>
+ #include <rex/platform/env.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <spdlog/sinks/android_sink.h>
++#endif
++
+ #if REX_PLATFORM_WIN32
+ #include <spdlog/sinks/msvc_sink.h>
+ #else
+@@ -103,6 +107,17 @@ std::vector<spdlog::sink_ptr> BuildDefaultSinks() {
+     sinks.push_back(g_file_sink);
+   for (auto& s : g_extra_sinks)
+     sinks.push_back(s);
++#if REX_PLATFORM_ANDROID
++  // stdout goes nowhere in an app process, so every log line is mirrored to
++  // logcat, the only live log on a device (adb logcat -s rexglue).
++  static const spdlog::sink_ptr logcat = [] {
++    auto sink = std::make_shared<spdlog::sinks::android_sink_mt>("rexglue");
++    sink->set_level(spdlog::level::trace);
++    sink->set_pattern("[%n] %v");
++    return spdlog::sink_ptr(sink);
++  }();
++  sinks.push_back(logcat);
++#endif
+   return sinks;
+ }
+ 
+diff --git a/src/core/main_android.cpp b/src/core/main_android.cpp
+new file mode 100644
+index 0000000..ce1f8e7
+--- /dev/null
++++ b/src/core/main_android.cpp
+@@ -0,0 +1,140 @@
++/**
++ * @file        rex/core/main_android.cpp
++ * @brief       Android application bootstrap and device API level query
++ *
++ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
++ *              All rights reserved.
++ *
++ * @license     BSD 3-Clause License
++ *              See LICENSE file in the root for full license text.
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <rex/main_android.h>
++
++#include <android/api-level.h>
++#include <pthread.h>
++
++#include <rex/assert.h>
++#include <rex/memory/utils.h>
++#include <rex/thread.h>
++
++namespace rex {
++
++namespace {
++
++int android_api_level_ = -1;
++JavaVM* android_java_vm_ = nullptr;
++jobject android_application_context_ = nullptr;
++
++// Threads that GetAndroidThreadJniEnv attached, so they can be detached again.
++// A thread that dies before shutdown detaches itself via the key destructor.
++pthread_key_t android_jni_detach_key_;
++bool android_jni_detach_key_created_ = false;
++
++void DetachCurrentThreadFromJavaVM(void* value) {
++  // Only ever registered with a non-null value, and only for threads this
++  // translation unit attached itself.
++  (void)value;
++  if (android_java_vm_) {
++    android_java_vm_->DetachCurrentThread();
++  }
++}
++
++}  // namespace
++
++bool InitializeAndroidAppFromMainThread(JavaVM* vm, jobject application_context) {
++  assert_null(android_java_vm_);
++  if (!vm) {
++    return false;
++  }
++
++  // Latch the API level before anything else: the AndroidInitialize functions
++  // below gate their dlsym lookups on GetAndroidApiLevel().
++  android_api_level_ = android_get_device_api_level();
++  if (android_api_level_ < 0) {
++    return false;
++  }
++
++  android_java_vm_ = vm;
++
++  JNIEnv* env = GetAndroidThreadJniEnv();
++  if (!env) {
++    android_java_vm_ = nullptr;
++    android_api_level_ = -1;
++    return false;
++  }
++  // The caller's local reference dies when it returns to Java, so keep our own.
++  android_application_context_ =
++      application_context ? env->NewGlobalRef(application_context) : nullptr;
++
++  if (pthread_key_create(&android_jni_detach_key_, DetachCurrentThreadFromJavaVM) == 0) {
++    android_jni_detach_key_created_ = true;
++  }
++
++  rex::memory::AndroidInitialize();
++  rex::thread::AndroidInitialize();
++  return true;
++}
++
++void ShutdownAndroidAppFromMainThread() {
++  if (!android_java_vm_) {
++    return;
++  }
++
++  rex::thread::AndroidShutdown();
++  rex::memory::AndroidShutdown();
++
++  if (android_application_context_) {
++    JNIEnv* env = GetAndroidThreadJniEnv();
++    if (env) {
++      env->DeleteGlobalRef(android_application_context_);
++    }
++    android_application_context_ = nullptr;
++  }
++
++  if (android_jni_detach_key_created_) {
++    pthread_key_delete(android_jni_detach_key_);
++    android_jni_detach_key_created_ = false;
++  }
++
++  android_java_vm_->DetachCurrentThread();
++  android_java_vm_ = nullptr;
++  android_api_level_ = -1;
++}
++
++int GetAndroidApiLevel() { return android_api_level_; }
++
++JavaVM* GetAndroidJavaVM() { return android_java_vm_; }
++
++jobject GetAndroidApplicationContext() { return android_application_context_; }
++
++JNIEnv* GetAndroidThreadJniEnv() {
++  if (!android_java_vm_) {
++    return nullptr;
++  }
++  JNIEnv* env = nullptr;
++  jint status = android_java_vm_->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
++  if (status == JNI_OK) {
++    return env;
++  }
++  if (status != JNI_EDETACHED) {
++    return nullptr;
++  }
++  if (android_java_vm_->AttachCurrentThread(&env, nullptr) != JNI_OK) {
++    return nullptr;
++  }
++  // Detach on thread exit. Skipping this leaks a Java thread object per guest
++  // thread that ever touches JNI.
++  if (android_jni_detach_key_created_) {
++    pthread_setspecific(android_jni_detach_key_, env);
++  }
++  return env;
++}
++
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index ce2f31d..f7ce741 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -53,6 +53,8 @@
+ 
+ #include <linux/ashmem.h>
+ 
++#include <rex/main_android.h>
++
+ // TODO(tomc): Android or maybe na. idk
+ // #include "xenia/base/main_android.h"
+ #endif
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index e70dfe8..c56fd84 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -283,10 +283,24 @@ static sem_t* RexCreateAnonymousSemaphore() {
+ }
+ #endif  // __APPLE__
+ 
++// Bionic implements neither PTHREAD_MUTEX_ROBUST nor pthread_mutex_consistent.
++#if REX_PLATFORM_LINUX && !REX_PLATFORM_ANDROID
++#define REX_HAS_ROBUST_MUTEX 1
++#else
++#define REX_HAS_ROBUST_MUTEX 0
++#endif
++#if REX_PLATFORM_ANDROID
++// Only robust mutexes return EOWNERDEAD, so this is never reached on Android;
++// it keeps the shared wait code compiling.
++static inline int pthread_mutex_consistent(pthread_mutex_t*) {
++  return 0;
++}
++#endif
++
+ class PosixConditionBase {
+  public:
+   PosixConditionBase() {
+-#if REX_PLATFORM_LINUX
++#if REX_HAS_ROBUST_MUTEX
+     // Use robust mutexes so waits can recover if owner thread terminates.
+     pthread_mutexattr_t attr;
+     if (pthread_mutexattr_init(&attr) == 0) {
+diff --git a/src/graphics/vulkan/shared_memory.cpp b/src/graphics/vulkan/shared_memory.cpp
+index d2e5d35..ab1bcd9 100644
+--- a/src/graphics/vulkan/shared_memory.cpp
++++ b/src/graphics/vulkan/shared_memory.cpp
+@@ -69,8 +69,15 @@ bool VulkanSharedMemory::Initialize() {
+   buffer_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+   buffer_create_info.queueFamilyIndexCount = 0;
+   buffer_create_info.pQueueFamilyIndices = nullptr;
+-  if (REXCVAR_GET(vulkan_sparse_shared_memory) &&
+-      vulkan_device->properties().sparseResidencyBuffer) {
++  bool allow_sparse_shared_memory = REXCVAR_GET(vulkan_sparse_shared_memory);
++#if REX_PLATFORM_ANDROID
++  // Qualcomm's Android drivers report sparse buffers but do not handle the
++  // 512 MB shared memory buffer with them.
++  if (vulkan_device->properties().vendorID == 0x5143) {
++    allow_sparse_shared_memory = false;
++  }
++#endif
++  if (allow_sparse_shared_memory && vulkan_device->properties().sparseResidencyBuffer) {
+     if (dfn.vkCreateBuffer(device, &buffer_create_info, nullptr, &buffer_) == VK_SUCCESS) {
+       VkMemoryRequirements buffer_memory_requirements;
+       dfn.vkGetBufferMemoryRequirements(device, buffer_, &buffer_memory_requirements);
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index c7c440d..2f823ab 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <array>
+ #include <filesystem>
++#include <string>
++#include <string_view>
+ 
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+@@ -23,10 +25,112 @@
+ REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
+                       "Path to SDL gamecontroller mappings file");
+ 
++REXCVAR_DEFINE_STRING(pad_button_map, "", "Input",
++                      "Controller button remapping as a comma-separated list of game=physical "
++                      "pairs, e.g. \"a=b,b=a,x=y,y=x\" for pads with the Nintendo layout. Names: "
++                      "a, b, x, y, lb, rb, lt, rt, back, start, ls, rs, up, down, left, right. "
++                      "Inputs not listed keep their own button");
++
+ namespace rex::input::sdl {
+ 
+ namespace {
+ 
++// The inputs pad_button_map can name: the digital buttons and the two
++// triggers, which count as pressed past a third of their travel when they
++// stand in for a button.
++struct PadInput {
++  std::string_view name;
++  uint16_t button;  // X_INPUT_GAMEPAD_* bit, or 0 for a trigger.
++  int trigger;      // 0 = left, 1 = right, -1 = not a trigger.
++};
++constexpr std::array<PadInput, 16> kPadInputs = {{
++    {"a", X_INPUT_GAMEPAD_A, -1},
++    {"b", X_INPUT_GAMEPAD_B, -1},
++    {"x", X_INPUT_GAMEPAD_X, -1},
++    {"y", X_INPUT_GAMEPAD_Y, -1},
++    {"lb", X_INPUT_GAMEPAD_LEFT_SHOULDER, -1},
++    {"rb", X_INPUT_GAMEPAD_RIGHT_SHOULDER, -1},
++    {"lt", 0, 0},
++    {"rt", 0, 1},
++    {"back", X_INPUT_GAMEPAD_BACK, -1},
++    {"start", X_INPUT_GAMEPAD_START, -1},
++    {"ls", X_INPUT_GAMEPAD_LEFT_THUMB, -1},
++    {"rs", X_INPUT_GAMEPAD_RIGHT_THUMB, -1},
++    {"up", X_INPUT_GAMEPAD_DPAD_UP, -1},
++    {"down", X_INPUT_GAMEPAD_DPAD_DOWN, -1},
++    {"left", X_INPUT_GAMEPAD_DPAD_LEFT, -1},
++    {"right", X_INPUT_GAMEPAD_DPAD_RIGHT, -1},
++}};
++constexpr uint8_t kTriggerAsButtonThreshold = 85;
++
++int FindPadInput(std::string_view name) {
++  for (size_t i = 0; i < kPadInputs.size(); ++i) {
++    if (kPadInputs[i].name == name) {
++      return int(i);
++    }
++  }
++  return -1;
++}
++
++// source[i] is the physical input that produces game input i. Parsed once: the
++// app sets pad_button_map before the game starts.
++const std::array<int, 16>& PadButtonMap() {
++  static const std::array<int, 16> map = [] {
++    std::array<int, 16> result;
++    for (size_t i = 0; i < result.size(); ++i) {
++      result[i] = int(i);
++    }
++    const std::string text = REXCVAR_GET(pad_button_map);
++    size_t start = 0;
++    while (start < text.size()) {
++      size_t end = text.find(',', start);
++      if (end == std::string::npos) {
++        end = text.size();
++      }
++      std::string_view pair(text.data() + start, end - start);
++      size_t equals = pair.find('=');
++      if (equals != std::string_view::npos) {
++        int game = FindPadInput(pair.substr(0, equals));
++        int physical = FindPadInput(pair.substr(equals + 1));
++        if (game >= 0 && physical >= 0) {
++          result[size_t(game)] = physical;
++        } else {
++          REXLOG_WARN("pad_button_map: ignoring unknown entry '{}'", pair);
++        }
++      }
++      start = end + 1;
++    }
++    return result;
++  }();
++  return map;
++}
++
++// Rewrites the buttons and triggers of a pad state according to pad_button_map.
++// A trigger mapped to itself keeps its analog value.
++void ApplyPadButtonMap(X_INPUT_GAMEPAD& pad) {
++  const auto& map = PadButtonMap();
++  const uint16_t buttons = pad.buttons;
++  const uint8_t triggers[2] = {pad.left_trigger, pad.right_trigger};
++  uint16_t new_buttons = buttons & ~uint16_t(0xF3FF);  // Guide and unknown bits stay.
++  uint8_t new_triggers[2] = {0, 0};
++  for (size_t i = 0; i < kPadInputs.size(); ++i) {
++    const PadInput& game = kPadInputs[i];
++    const PadInput& physical = kPadInputs[size_t(map[i])];
++    const bool pressed = physical.trigger >= 0
++                             ? triggers[physical.trigger] >= kTriggerAsButtonThreshold
++                             : (buttons & physical.button) != 0;
++    if (game.trigger >= 0) {
++      new_triggers[game.trigger] =
++          physical.trigger >= 0 ? triggers[physical.trigger] : (pressed ? 255 : 0);
++    } else if (pressed) {
++      new_buttons |= game.button;
++    }
++  }
++  pad.buttons = new_buttons;
++  pad.left_trigger = new_triggers[0];
++  pad.right_trigger = new_triggers[1];
++}
++
+ // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
+ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
+ 
+@@ -89,6 +193,12 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+           this);
+ 
+       // Initialize game controller subsystem
++#if REX_PLATFORM_ANDROID
++      // Android may recreate the SDL surface while the activity still owns
++      // input focus. SDL's cached keyboard-focus window is null in that
++      // interval and it would silently discard every button press.
++      SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1", SDL_HINT_OVERRIDE);
++#endif
+       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+         REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
+         return;
+@@ -216,6 +326,7 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+     controller->state_changed = false;
+   }
+   std::memcpy(out_state, &controller->state, sizeof(*out_state));
++  ApplyPadButtonMap(out_state->gamepad);
+   if (!is_active) {
+     // Simulate an "untouched" controller. When we become active again the
+     // pressed buttons aren't lost and will be visible again.
+@@ -314,9 +425,11 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+   // If input is not active (e.g. due to a dialog overlay), force buttons to
+   // "unpressed". The algorithm will automatically send UP events when
+   // 'is_active()' goes low and DOWN events when it goes high again.
++  X_INPUT_GAMEPAD mapped_pad = controller->state.gamepad;
++  ApplyPadButtonMap(mapped_pad);
+   const uint64_t curr_butts =
+-      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(controller->state.gamepad.buttons)) |
+-                   AnalogToKeyfield(controller->state.gamepad))
++      is_active ? (static_cast<uint64_t>(static_cast<uint16_t>(mapped_pad.buttons)) |
++                   AnalogToKeyfield(mapped_pad))
+                 : uint64_t(0);
+   KeystrokeState& last = controller->keystroke;
+ 
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d86..be94e3d 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -53,6 +53,14 @@ add_library(rex::runtime ALIAS rexruntime)
+ add_library(rex::system ALIAS rexruntime)
+ add_library(rex::kernel ALIAS rexruntime)
+ 
++if(ANDROID AND REXGLUE_ADRENOTOOLS_DIR)
++    # See src/ui/CMakeLists.txt. The hook libraries are separate shared objects
++    # that the app has to ship next to librexruntime.so.
++    add_subdirectory(${REXGLUE_ADRENOTOOLS_DIR} ${CMAKE_BINARY_DIR}/adrenotools EXCLUDE_FROM_ALL)
++    target_link_libraries(rexruntime PRIVATE adrenotools)
++    add_dependencies(rexruntime hook_impl main_hook file_redirect_hook gsl_alloc_hook)
++endif()
++
+ set_target_properties(rexruntime PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
+ 
+ rex_target_pch(rexruntime
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..04304bc 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -22,6 +22,10 @@
+ #include <rex/platform.h>
+ #include <rex/platform/dynlib.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <dlfcn.h>
++#endif
++
+ namespace rex::system {
+ 
+ namespace {
+@@ -45,6 +49,19 @@ std::string PluginFileName(std::string_view name) {
+ #endif
+ }
+ 
++// Where plugin binaries are looked for: next to the executable, except on
++// Android, where the "executable" is the system's app_process and the app's
++// libraries live in its native library folder, next to this runtime library.
++std::filesystem::path PluginFolder() {
++#if REX_PLATFORM_ANDROID
++  Dl_info info{};
++  if (dladdr(reinterpret_cast<const void*>(&PluginFileName), &info) && info.dli_fname) {
++    return std::filesystem::path(info.dli_fname).parent_path();
++  }
++#endif
++  return rex::filesystem::GetExecutableFolder();
++}
++
+ // Plugins stay loaded for process lifetime: guest threads may still be in
+ // plugin code pages at shutdown.
+ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
+@@ -55,7 +72,7 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
+ }  // namespace
+ 
+ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+-  auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
++  auto path = PluginFolder() / PluginFileName(name);
+   if (!std::filesystem::exists(path)) {
+     REXSYS_ERROR(
+         "GPU plugin '{}' not found at {}. Stage it next to the executable "
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index bf449f4..d43cfc0 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -16,7 +16,7 @@
+ #include <unordered_set>
+ #include <mutex>
+ 
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+ #include <sys/mman.h>
+ #endif
+ 
+@@ -155,9 +155,10 @@ bool Memory::Initialize() {
+     return false;
+   }
+ 
+-#if REX_PLATFORM_MAC
+-  // On macOS, reserve a contiguous host range first, then carve guest views
+-  // into it with MAP_SHARED|MAP_FIXED so all views share the same backing fd.
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
++  // On macOS and Android, reserve a contiguous host range first, then carve
++  // guest views into it (probing fixed addresses with MAP_FIXED, as below,
++  // could overwrite mappings the Android runtime already owns) with MAP_SHARED|MAP_FIXED so all views share the same backing fd.
+   if (MapViewsMac()) {
+     REXSYS_ERROR("Unable to find a continuous block in the 64bit address space.");
+     assert_always();
+@@ -319,7 +320,7 @@ static const struct {
+         0x0000000100000000ull,
+     },
+ };
+-#if REX_PLATFORM_MAC
++#if REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+ int Memory::MapViewsMac() {
+   assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
+ 
+@@ -363,7 +364,7 @@ int Memory::MapViewsMac() {
+ 
+   return 0;
+ }
+-#endif  // REX_PLATFORM_MAC
++#endif  // REX_PLATFORM_MAC || REX_PLATFORM_ANDROID
+ 
+ int Memory::MapViews(uint8_t* mapping_base) {
+   assert_true(rex::countof(map_info) == rex::countof(views_.all_views));
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5bd3dc5..f97c307 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -72,6 +72,10 @@ elseif(APPLE)
+     set(REXUI_PLATFORM_SOURCES
+         surface_mac.cpp
+     )
++elseif(ANDROID)
++    set(REXUI_PLATFORM_SOURCES
++        surface_android.cpp
++    )
+ else()
+     set(REXUI_PLATFORM_SOURCES
+         surface_gnulinux.cpp
+@@ -146,7 +150,9 @@ if(REXGLUE_USE_VULKAN)
+ endif()
+ 
+ # Platform-specific dependencies
+-if(UNIX AND NOT APPLE)
++if(ANDROID)
++    target_link_libraries(rexui PUBLIC android)
++elseif(UNIX AND NOT APPLE)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+     # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+@@ -174,3 +180,11 @@ if(REXGLUE_USE_D3D12)
+     target_link_libraries(rexui PUBLIC dxc-headers)
+ endif()
+ 
++
++# Custom Vulkan drivers on Android (Mesa Turnip and the like) through
++# libadrenotools, when its source directory is given. The library itself is
++# added and linked in src/system/CMakeLists.txt, where rexruntime is defined.
++if(ANDROID AND REXGLUE_ADRENOTOOLS_DIR)
++    target_include_directories(rexui PRIVATE ${REXGLUE_ADRENOTOOLS_DIR}/include)
++    target_compile_definitions(rexui PRIVATE REX_HAS_ADRENOTOOLS=1)
++endif()
+diff --git a/src/ui/surface_android.cpp b/src/ui/surface_android.cpp
+new file mode 100644
+index 0000000..aa665cb
+--- /dev/null
++++ b/src/ui/surface_android.cpp
+@@ -0,0 +1,44 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2021 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ *
++ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <rex/ui/surface_android.h>
++
++namespace rex {
++namespace ui {
++
++bool AndroidNativeWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  if (!window_) {
++    width_out = 0;
++    height_out = 0;
++    return false;
++  }
++  const int32_t width = ANativeWindow_getWidth(window_);
++  const int32_t height = ANativeWindow_getHeight(window_);
++  // Negative results are the documented error return; the caller treats a zero
++  // size as "not ready to present yet" rather than as a hard failure.
++  if (width <= 0 || height <= 0) {
++    width_out = 0;
++    height_out = 0;
++    return false;
++  }
++  width_out = uint32_t(width);
++  height_out = uint32_t(height);
++  return true;
++}
++
++}  // namespace ui
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/ui/vulkan/vulkan_device.cpp b/src/ui/vulkan/vulkan_device.cpp
+index 8197bb4..2ae3581 100644
+--- a/src/ui/vulkan/vulkan_device.cpp
++++ b/src/ui/vulkan/vulkan_device.cpp
+@@ -32,11 +32,12 @@ REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid;
+ // default both to false on macOS so the device can still be selected.
+-REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader, !REX_PLATFORM_MAC, "UI/Vulkan",
++REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader, !REX_PLATFORM_MAC && !REX_PLATFORM_ANDROID, "UI/Vulkan",
+                     "Require geometryShader support for Vulkan GPU emulation (disable to allow "
+                     "fallback primitive emulation paths)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+-REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid, !REX_PLATFORM_MAC, "UI/Vulkan",
++REXCVAR_DEFINE_BOOL(vulkan_require_fill_mode_non_solid,
++                    !REX_PLATFORM_MAC && !REX_PLATFORM_ANDROID, "UI/Vulkan",
+                     "Require fillModeNonSolid support for Vulkan GPU emulation (disable to "
+                     "allow fallback to solid fill for line/point polygon modes)")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+diff --git a/src/ui/vulkan/vulkan_instance.cpp b/src/ui/vulkan/vulkan_instance.cpp
+index 914b311..1977a95 100644
+--- a/src/ui/vulkan/vulkan_instance.cpp
++++ b/src/ui/vulkan/vulkan_instance.cpp
+@@ -25,6 +25,15 @@
+ #include "vulkan_moltenvk.h"
+ #endif
+ 
++#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
++#include <cstdlib>
++#include <filesystem>
++
++#include <dlfcn.h>
++
++#include <adrenotools/driver.h>
++#endif
++
+ REXCVAR_DEFINE_BOOL(vulkan_log_debug_messages, true, "UI/Vulkan", "Log Vulkan debug messages");
+ 
+ namespace rex {
+@@ -74,8 +83,41 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+     }
+     return nullptr;
+   }
++#else
++#if REX_PLATFORM_ANDROID && defined(REX_HAS_ADRENOTOOLS)
++  // A user-supplied Vulkan driver (typically Mesa Turnip for Adreno GPUs, whose
++  // stock drivers have trouble with this renderer). The app sets these before
++  // the runtime starts; libadrenotools opens the system loader with the driver
++  // swapped for the one in the given folder, without root.
++  {
++    const char* driver_dir = std::getenv("REX_VULKAN_DRIVER_DIR");
++    const char* driver_name = std::getenv("REX_VULKAN_DRIVER_NAME");
++    const char* hook_dir = std::getenv("REX_VULKAN_DRIVER_HOOK_DIR");
++    const char* tmp_dir = std::getenv("REX_VULKAN_DRIVER_TMP_DIR");
++    if (driver_dir && *driver_dir && driver_name && *driver_name && hook_dir && *hook_dir &&
++        tmp_dir && *tmp_dir) {
++      std::error_code ec;
++      if (!std::filesystem::is_regular_file(std::filesystem::path(driver_dir) / driver_name, ec)) {
++        REXLOG_ERROR("Custom Vulkan driver {}{} not found; using the system driver", driver_dir,
++                     driver_name);
++      } else if (void* custom_loader = adrenotools_open_libvulkan(
++                     RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp_dir, hook_dir, driver_dir,
++                     driver_name, nullptr, nullptr)) {
++        vulkan_instance->loader_.Adopt(custom_loader);
++        loader_loaded = true;
++        REXLOG_INFO("Vulkan: using the custom driver {}", driver_name);
++      } else {
++        REXLOG_ERROR("Custom Vulkan driver {} could not be loaded; using the system driver",
++                     driver_name);
++      }
++    }
++  }
++  if (!loader_loaded) {
++    loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
++  }
+ #else
+   loader_loaded = vulkan_instance->loader_.Load(platform::lib_names::kVulkanLoader);
++#endif
+   if (!loader_loaded) {
+     REXLOG_ERROR("Failed to load {}", platform::lib_names::kVulkanLoader);
+     return nullptr;
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 2251429..0fb8ff3 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -35,6 +35,8 @@
+ #include <SDL3/SDL_metal.h>
+ 
+ #include <rex/ui/surface_mac.h>
++#elif REX_PLATFORM_ANDROID
++#include <rex/ui/surface_android.h>
+ #else
+ #include <X11/Xlib-xcb.h>
+ #include <rex/ui/surface_gnulinux.h>
+@@ -143,6 +145,13 @@ bool WindowSDL::OpenImpl() {
+ #else
+   int initial_width = int(SizeToPhysical(GetDesiredLogicalWidth()));
+   int initial_height = int(SizeToPhysical(GetDesiredLogicalHeight()));
++#endif
++#if REX_PLATFORM_ANDROID
++  // The presenter builds a VkSurfaceKHR from this window's ANativeWindow, so
++  // SDL must set the surface up for Vulkan rather than GLES. Android windows
++  // are always full-screen and not resizable in the desktop sense.
++  flags |= SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN;
++  flags &= ~SDL_WindowFlags(SDL_WINDOW_RESIZABLE);
+ #endif
+   sdl_window_ = SDL_CreateWindow(GetTitle().c_str(), initial_width, initial_height, flags);
+   if (!sdl_window_) {
+@@ -398,6 +407,17 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+       SDL_Metal_DestroyView(metal_view);
+     }
+   }
++#elif REX_PLATFORM_ANDROID
++  // SDL owns the Android window; the presenter needs the ANativeWindow behind
++  // it to create a VkAndroidSurfaceKHR. The pointer is null while the activity
++  // is in the background.
++  if (allowed_types & Surface::kTypeFlag_AndroidNativeWindow) {
++    auto* native_window = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
++        SDL_GetWindowProperties(sdl_window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
++    if (native_window) {
++      return std::make_unique<AndroidNativeWindowSurface>(native_window);
++    }
++  }
+ #else
+   SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
+   if (allowed_types & Surface::kTypeFlag_WaylandSurface) {
+diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
+index 77bb1dc..edfdd07 100644
+--- a/src/ui/windowed_app_main_sdl.cpp
++++ b/src/ui/windowed_app_main_sdl.cpp
+@@ -22,6 +22,17 @@
+ #include <rex/ui/windowed_app.h>
+ #include <rex/ui/windowed_app_context_sdl.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <cstdio>
++
++#include <jni.h>
++
++#include <SDL3/SDL.h>
++#include <SDL3/SDL_main.h>
++
++#include <rex/main_android.h>
++#endif
++
+ #if REX_PLATFORM_WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -126,8 +137,40 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
+ 
+ #else
+ 
++#if REX_PLATFORM_ANDROID
++// SDL_main.h renames main to SDL_main, which SDL's activity calls from its own
++// thread once the Java side is up.
++int main(int argc, char* argv[]) {
++  // Must run before anything touches guest memory or names a thread: it
++  // latches the API level that the memory and threading code gate their
++  // ASharedMemory_create and pthread_getname_np lookups on. SDL's JNI_OnLoad
++  // has already run by this point, so the VM and activity are available.
++  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++  JavaVM* vm = nullptr;
++  if (env) {
++    env->GetJavaVM(&vm);
++  }
++  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
++  if (!rex::InitializeAndroidAppFromMainThread(vm, activity)) {
++    std::fprintf(stderr, "Failed to initialize Android app state\n");
++    return EXIT_FAILURE;
++  }
++  if (env && activity) {
++    // InitializeAndroidAppFromMainThread took its own global reference.
++    env->DeleteLocalRef(activity);
++  }
++  // The handheld's built-in pad is an Android InputDevice; desktop-style
++  // HIDAPI discovery would only add a second scanner to every event pump.
++  SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI, "0", SDL_HINT_OVERRIDE);
++
++  int result = RunWindowedApp(argc, argv);
++  rex::ShutdownAndroidAppFromMainThread();
++  return result;
++}
++#else
+ int main(int argc, char* argv[]) {
+   return RunWindowedApp(argc, argv);
+ }
++#endif
+ 
+ #endif

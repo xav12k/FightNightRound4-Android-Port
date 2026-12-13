@@ -1,0 +1,25 @@
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 76cc8776..a1c37f22 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -9,6 +9,7 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <cstring>
+ #include <utility>
+@@ -547,6 +548,12 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
+         "Unhandled guest access violation: {} of guest 0x{:08X} (host 0x{:016X}) on thread 0x{:X}",
+         is_write ? "write" : "read", virtual_address, reinterpret_cast<uintptr_t>(host_address),
+         rex::thread::current_thread_id());
++    // DEBUG (Round 4 bring-up): a guest null-page access is never recovered; without this the
++    // thread retries the same instruction forever. Abort once so Android records a backtrace
++    // that names the guest functions involved.
++    if (virtual_address < 0x10000) {
++      std::abort();
++    }
+     return false;
+   }
+ 

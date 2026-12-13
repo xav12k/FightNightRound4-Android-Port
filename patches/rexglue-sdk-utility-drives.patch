@@ -1,0 +1,103 @@
+--- a/src/filesystem/virtual_file_system.cpp
++++ b/src/filesystem/virtual_file_system.cpp
+@@ -133,6 +133,15 @@
+   auto relative_path = normalized_path.substr(device->mount_path().size());
+   auto* entry = device->ResolvePath(relative_path);
+ 
++  // The first scratch: and cache: accesses go to the log at info level, to
++  // see whether the game records its instant replays there.
++  static int utility_logged = 0;
++  if (utility_logged < 128 && (rex::string::utf8_starts_with_case(path, "scratch:") ||
++                               rex::string::utf8_starts_with_case(path, "cache"))) {
++    ++utility_logged;
++    REXFS_INFO("VFS utility drive: '{}' -> {}", path, entry ? "found" : "not found");
++  }
++
+   if (entry) {
+     if (had_symlink) {
+       REXFS_TRACE("VFS resolved '{}' via symlink '{}' on device '{}' -> '{}'", path,
+--- a/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_ob.cpp
+@@ -180,7 +180,20 @@
+   if (rex::string::utf8_starts_with(path, u8"\\??\\")) {
+     path = path.substr(4);  // Strip the full qualifier
+   }
++  if (rex::string::utf8_starts_with(path, u8"\\System??\\")) {
++    path = path.substr(10);
++  }
++
++  // As in Xenia: a link the host already set up (scratch:) wins over the one
++  // the game makes for its own device, and the game is told it succeeded.
++  std::string existing;
++  if (REX_KERNEL_FS()->FindSymbolicLink(path, existing)) {
++    REXKRNL_INFO("ObCreateSymbolicLink({} => {}): kept existing link to {}", path, target,
++                 existing);
++    return X_STATUS_SUCCESS;
++  }
+ 
++  REXKRNL_INFO("ObCreateSymbolicLink({} => {})", path, target);
+   if (!REX_KERNEL_FS()->RegisterSymbolicLink(path, target)) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+--- a/src/system/runtime.cpp
++++ b/src/system/runtime.cpp
+@@ -33,6 +33,10 @@
+ REXCVAR_DEFINE_STRING(update_data_root, "", "Runtime", "Override update data path");
+ REXCVAR_DEFINE_STRING(cache_root, "", "Runtime", "Override shader cache path");
+ REXCVAR_DEFINE_STRING(metadata_root, "", "Runtime", "Override metadata path");
++REXCVAR_DEFINE_BOOL(mount_scratch, true, "Runtime",
++                    "Mount scratch: in user_data_root/scratch (some games record replays there)");
++REXCVAR_DEFINE_BOOL(mount_cache, true, "Runtime",
++                    "Mount cache:, cache0: and cache1: in user_data_root (some games record replays there)");
+ 
+ namespace rex {
+ 
+@@ -336,6 +340,36 @@
+     }
+   }
+ 
++  // Host folders in user_data_root for the console's utility drives, as
++  // Xenia's mount_scratch and mount_cache do. Fight Night Champion opens
++  // cache:\ at startup and records its instant replays on these drives;
++  // without them the game turns replays off.
++  auto mount_user_folder = [&](const char* mount_path, const char* folder, const char* link) {
++    auto host_path = std::filesystem::absolute(user_data_root_) / folder;
++    auto user_device =
++        std::make_unique<rex::filesystem::HostPathDevice>(mount_path, host_path, false);
++    if (!user_device->Initialize()) {
++      REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize {}", host_path.string());
++    } else if (!file_system_->RegisterDevice(std::move(user_device))) {
++      REXSYS_ERROR("Runtime::SetupVfs: Failed to register {}", mount_path);
++    } else {
++      file_system_->RegisterSymbolicLink(link, mount_path);
++      REXSYS_INFO("  Mounted {} at {}", host_path.string(), link);
++    }
++  };
++  if (!user_data_root_.empty()) {
++    if (REXCVAR_GET(mount_scratch)) {
++      mount_user_folder("\\SCRATCH", "scratch", "scratch:");
++    }
++    if (REXCVAR_GET(mount_cache)) {
++      // cache0 and cache1 first: the VFS picks the first device whose mount
++      // path starts the path, and \CACHE would also match \CACHE0.
++      mount_user_folder("\\CACHE0", "cache0", "cache0:");
++      mount_user_folder("\\CACHE1", "cache1", "cache1:");
++      mount_user_folder("\\CACHE", "cache", "cache:");
++    }
++  }
++
+   // Setup NullDevice for raw HDD partition accesses
+   // Cache/STFC code baked into games tries reading/writing to these
+   // Using a NullDevice returns success to all IO requests, allowing games
+@@ -350,9 +384,8 @@
+     REXSYS_DEBUG("  Registered NullDevice for \\Device\\Harddisk0\\{{Partition0,Cache0,Cache1}}");
+   }
+ 
+-  // NOTE: Do NOT register a device for cache: paths
+-  // Games handle "device not found" gracefully but don't handle actual device
+-  // errors (like NAME_COLLISION) well. Let cache: fail cleanly.
++  // cache: is mounted above unless mount_cache is off; then it fails cleanly
++  // with "device not found", which games handle.
+ 
+   return true;
+ }

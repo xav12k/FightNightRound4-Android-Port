@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Single-colour glove for Android's themed icons: the body with the thumb
+     cut out, the thumb drawn again slightly smaller, and the cuff. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M38,62C32,46 35,27 54,22C71,18 83,30 82,45C81,56 77,63 71,67L44,68C41,67 39,65 38,62ZM37,50C35,43 41,39 46,42C51,45 55,54 57,61C58,66 55,68 51,68L44,68C40,66 37,58 37,50Z" />
+    <group
+        android:pivotX="47"
+        android:pivotY="56"
+        android:scaleX="0.8"
+        android:scaleY="0.8">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M37,50C35,43 41,39 46,42C51,45 55,54 57,61C58,66 55,68 51,68L44,68C40,66 37,58 37,50Z" />
+    </group>
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,71L69,71L68.5,82Q68.5,85 66,85L48,85Q45.5,85 45.5,82Z" />
+</vector>

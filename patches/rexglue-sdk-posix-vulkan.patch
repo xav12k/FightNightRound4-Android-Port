@@ -1,0 +1,545 @@
+# Fixes for the SDK's Vulkan backend and POSIX runtime, needed off Windows
+# (Linux and Android). Applied after rexglue-sdk.patch.
+#   - Vulkan: texture result exponent bias read from fetch constant word 3, not
+#     the LOD bias bits of word 4 (textures with a LOD bias rendered black)
+#   - write-watch faults no longer parse /proc/self/maps under the global lock
+#   - committing memory no longer parses /proc/self/maps
+#   - Winsock ioctl codes (FIONBIO, FIONREAD) translated to their POSIX values
+#   - waits on several objects are woken by signals instead of polling: a wait
+#     shorter than 1 ms did not sleep at all, so the audio worker spun on a
+#     core (the approach of Buku313's Android fork of the SDK)
+#   - fnc_gpu_swap_count exported for the frame rate counter off Windows
+#   - guest clock: the host time is read with the clock's lock held; read
+#     before it, time was counted twice whenever one thread overtook another
+#     there, and guest time ran fast in bursts on a busy machine
+diff --git a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+index a4fe0ae..049ae99 100644
+--- a/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
++++ b/src/graphics/pipeline/shader/spirv_translator_fetch.cpp
+@@ -2035,10 +2035,22 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
+         }
+ 
+         // Apply the exponent bias from the bits 13:18 of the fetch constant
+-        // word 4.
++        // word 3 (the same bits of the word 4 are a part of the LOD bias).
++        id_vector_temp_.clear();
++        id_vector_temp_.push_back(const_int_0_);
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) >> 2)));
++        id_vector_temp_.push_back(
++            builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) & 3)));
++        spv::Id fetch_constant_word_3_signed = builder_->createUnaryOp(
++            spv::OpBitcast, type_int_,
++            builder_->createLoad(
++                builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
++                                            id_vector_temp_),
++                spv::NoPrecision));
+         spv::Id result_exponent_bias = builder_->createBinBuiltinCall(
+             type_float_, ext_inst_glsl_std_450_, GLSLstd450Ldexp, const_float_1_,
+-            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_4_signed,
++            builder_->createTriOp(spv::OpBitFieldSExtract, type_int_, fetch_constant_word_3_signed,
+                                   builder_->makeUintConstant(13), builder_->makeUintConstant(6)));
+         {
+           uint32_t result_remaining_components = used_result_nonzero_components;
+diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
+index 2b93005..7c15e6f 100644
+--- a/src/system/mmio_handler.cpp
++++ b/src/system/mmio_handler.cpp
+@@ -402,6 +402,22 @@ bool MMIOHandler::ExceptionCallback(arch::Exception* ex) {
+     }
+   }
+   if (!range) {
++#if REX_PLATFORM_LINUX
++    // lrh: on Linux the protection query below parses /proc/self/maps, which
++    // takes far longer than everything else here and runs under the global
++    // lock on every write-watch hit (dozens per frame in some titles, stalling
++    // every thread that needs the lock). For writes, ask the memory system
++    // first: it knows from its own tables whether a watch is set on the page,
++    // and it restores write access itself when another thread has already
++    // cleared the watch. Only a write it cannot explain reaches the slow
++    // query.
++    if (is_write && access_violation_callback_ &&
++        access_violation_callback_(global_critical_region_.Acquire(),
++                                   access_violation_callback_context_, fault_host_address,
++                                   true)) {
++      return true;
++    }
++#endif
+     // Recheck if the pages are still protected (race condition - another thread
+     // clears the watch we just hit).
+     // Do this under the lock so we don't introduce another race condition.
+diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
+index 0c542aa..d3537d0 100644
+--- a/src/system/xmemory.cpp
++++ b/src/system/xmemory.cpp
+@@ -608,7 +608,11 @@ bool Memory::AccessViolationCallback(std::unique_lock<std::recursive_mutex> glob
+           reinterpret_cast<uintptr_t>(host_address) & ~(uintptr_t(host_page_size - 1));
+       if (rex::memory::Protect(reinterpret_cast<void*>(page_base), host_page_size,
+                                rex::memory::PageAccess::kReadWrite, nullptr)) {
+-        REXSYS_WARN(
++        // lrh: debug level, not a warning. Since the fault handler stopped
++        // querying host protection first, this path also takes the ordinary
++        // case of two threads hitting the same watch (the second finds it
++        // already cleared), about a hundred times a second in some titles.
++        REXSYS_DEBUG(
+             "Recovered stale physical page protection for guest {:08X} (host {:016X}, "
+             "guest_protect {:08X})",
+             virtual_address, static_cast<uint64_t>(page_base), guest_protect);
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index 34a51a9..8a37884 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -278,11 +278,14 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
+   if (errno == EEXIST && base_address &&
+       (allocation_type == AllocationType::kCommit ||
+        allocation_type == AllocationType::kReserveCommit)) {
+-    // Verify the entire range is mapped before using mprotect
+-    if (IsRangeFullyMapped(base_address, length)) {
+-      if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
+-        return base_address;
+-      }
++    // lrh: mprotect already fails with ENOMEM when any part of the range is
++    // unmapped, so let the kernel do that check. The previous pre-check
++    // re-parsed /proc/self/maps on every commit; callers hold the global
++    // critical region here, so one slow parse stalled every guest thread
++    // (Fight Night Champion dropped to ~1 fps once its job system started
++    // creating kernel objects).
++    if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
++      return base_address;
+     }
+   }
+ #endif
+diff --git a/src/core/socket_posix.cpp b/src/core/socket_posix.cpp
+index b4b885a..52f49bf 100644
+--- a/src/core/socket_posix.cpp
++++ b/src/core/socket_posix.cpp
+@@ -3,17 +3,59 @@
+ 
+ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only");
+ 
++#include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <unistd.h>
+ 
++#include <cstdint>
++#include <cstring>
++
+ namespace rex::net {
+ 
+ int socket_close(SocketHandle handle) {
+   return close(static_cast<int>(handle));
+ }
+ 
++namespace {
++
++// lrh: guests pass Winsock ioctl codes with big-endian arguments. The codes
++// differ from the host's, so passing them through made every call fail and
++// left sockets blocking (a guest accept() poll then hangs its thread).
++constexpr uint32_t kWinsockFionbio = 0x8004667E;
++constexpr uint32_t kWinsockFionread = 0x4004667F;
++
++uint32_t LoadGuestU32(const uint8_t* p) {
++  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
++}
++
++void StoreGuestU32(uint8_t* p, uint32_t v) {
++  p[0] = uint8_t(v >> 24);
++  p[1] = uint8_t(v >> 16);
++  p[2] = uint8_t(v >> 8);
++  p[3] = uint8_t(v);
++}
++
++}  // namespace
++
+ int socket_ioctl(SocketHandle handle, uint32_t cmd, uint8_t* arg) {
+-  return ioctl(static_cast<int>(handle), cmd, arg);
++  int fd = static_cast<int>(handle);
++  if (cmd == kWinsockFionbio && arg) {
++    int flags = fcntl(fd, F_GETFL, 0);
++    if (flags < 0) {
++      return -1;
++    }
++    flags = LoadGuestU32(arg) ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
++    return fcntl(fd, F_SETFL, flags);
++  }
++  if (cmd == kWinsockFionread && arg) {
++    int available = 0;
++    int ret = ioctl(fd, FIONREAD, &available);
++    if (ret >= 0) {
++      StoreGuestU32(arg, static_cast<uint32_t>(available));
++    }
++    return ret;
++  }
++  return ioctl(fd, cmd, arg);
+ }
+ 
+ }  // namespace rex::net
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index fd454c2..e70dfe8 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -336,7 +336,73 @@ class PosixConditionBase {
+     }
+   }
+ 
+-  static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
++  // A multi-handle wait has no POSIX equivalent, so WaitMultiple scans the
++  // handles itself. It used to rescan on a 1 ms timer, try-locking every
++  // handle, and a wait shorter than a millisecond (every slice of an
++  // alertable wait) did not sleep at all: the audio worker, which waits on
++  // nine handles, spent most of a core in here.
++  //
++  // A shared condition lets the scan be woken by a signal instead. Only a
++  // handle somebody is multi-waiting on notifies it (multi_wait_refs_), or
++  // every event and semaphore in the process would wake every multi-waiter.
++  //
++  // Lock order is always handle mutex then this one, never the reverse: the
++  // scan releases every handle lock before it waits here.
++  static std::mutex& wait_any_mutex() {
++    static std::mutex mutex;
++    return mutex;
++  }
++  static std::condition_variable& wait_any_cond() {
++    static std::condition_variable cond;
++    return cond;
++  }
++  // Guarded by wait_any_mutex().
++  static uint64_t& wait_any_generation() {
++    static uint64_t generation = 0;
++    return generation;
++  }
++  // Wakes every multi-handle scan. For the paths that are not a handle signal:
++  // queueing a user callback has to break the wait it is meant to interrupt.
++  static void NotifyWaitAnyUnconditional() {
++    {
++      std::lock_guard<std::mutex> lock(wait_any_mutex());
++      ++wait_any_generation();
++    }
++    wait_any_cond().notify_all();
++  }
++  // The signal path. Callers hold this handle's mutex and have already made the
++  // handle signalled, so a scan that misses the notify still sees the state.
++  void NotifyWaitAny() {
++    if (multi_wait_refs_.load(std::memory_order_seq_cst) == 0) {
++      return;
++    }
++    NotifyWaitAnyUnconditional();
++  }
++
++  // Marks handles as multi-waited for as long as a scan is running, so signals
++  // to them are worth a notify. Published before the first scan reads any
++  // handle state: either the signaller sees the count and wakes the scan, or it
++  // set the state before the scan looked.
++  class MultiWaitRefs {
++   public:
++    explicit MultiWaitRefs(const std::vector<PosixConditionBase*>& handles) : handles_(handles) {
++      for (auto* handle : handles_) {
++        handle->multi_wait_refs_.fetch_add(1, std::memory_order_seq_cst);
++      }
++    }
++    ~MultiWaitRefs() {
++      for (auto* handle : handles_) {
++        handle->multi_wait_refs_.fetch_sub(1, std::memory_order_seq_cst);
++      }
++    }
++    MultiWaitRefs(const MultiWaitRefs&) = delete;
++    MultiWaitRefs& operator=(const MultiWaitRefs&) = delete;
++
++   private:
++    const std::vector<PosixConditionBase*>& handles_;
++  };
++
++  static std::pair<WaitResult, size_t> WaitMultiple(const std::vector<PosixConditionBase*>& handles,
+                                                     bool wait_all,
+                                                     std::chrono::milliseconds timeout) {
+     assert_true(!handles.empty());
+@@ -351,88 +417,115 @@ class PosixConditionBase {
+                         ? std::chrono::steady_clock::time_point::max()
+                         : start_time + timeout;
+ 
+-    while (true) {
+-      size_t first_signaled = std::numeric_limits<size_t>::max();
+-      bool condition_met = false;
+-      bool all_locked = true;
++    MultiWaitRefs refs(handles);
+ 
+-      std::vector<std::unique_lock<std::mutex>> locks;
++    // Reused across iterations so a scan does not allocate. Only wait_all needs
++    // it; a WaitAny holds one lock at a time.
++    std::vector<std::unique_lock<std::mutex>> locks;
++    if (wait_all) {
+       locks.reserve(handles.size());
++    }
+ 
+-      for (size_t i = 0; i < handles.size(); ++i) {
++    while (true) {
++      // Read before the scan: a signal that arrives while scanning changes this,
++      // and the wait below then returns immediately instead of sleeping through
++      // the thing it was waiting for.
++      uint64_t generation_before_scan;
++      {
++        std::lock_guard<std::mutex> lock(wait_any_mutex());
++        generation_before_scan = wait_any_generation();
++      }
++
++      if (!wait_all) {
++        // One handle at a time: a wait for any handle needs no consistent
++        // snapshot across them, the first signalled one found is a correct
++        // answer. No try-lock, so no contention spin.
++        for (size_t i = 0; i < handles.size(); ++i) {
++          auto* handle = handles[i];
+ #if REX_PLATFORM_LINUX
+-        auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
+-        int result = pthread_mutex_trylock(native_mutex);
+-        if (result == 0 || result == EOWNERDEAD) {
++          auto native_mutex = static_cast<pthread_mutex_t*>(handle->mutex_.native_handle());
++          int result = pthread_mutex_lock(native_mutex);
+           if (result == EOWNERDEAD) {
+             pthread_mutex_consistent(native_mutex);
++          } else if (result != 0) {
++            continue;
+           }
+-          locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
+-        } else {
+-          all_locked = false;
+-          break;
+-        }
++          std::unique_lock<std::mutex> lock(handle->mutex_, std::adopt_lock);
+ #else
+-        locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
+-        if (!locks.back().owns_lock()) {
+-          all_locked = false;
+-          break;
+-        }
++          std::unique_lock<std::mutex> lock(handle->mutex_);
+ #endif
+-      }
+-
+-      if (!all_locked) {
++          if (handle->signaled()) {
++            handle->post_execution();
++            return std::make_pair(WaitResult::kSuccess, i);
++          }
++        }
++      } else {
++        bool all_locked = true;
+         locks.clear();
+-        std::this_thread::yield();
+-        continue;
+-      }
+-
+-      if (wait_all) {
+-        bool all_signaled = true;
+         for (size_t i = 0; i < handles.size(); ++i) {
+-          if (!handles[i]->signaled()) {
+-            all_signaled = false;
++#if REX_PLATFORM_LINUX
++          auto native_mutex = static_cast<pthread_mutex_t*>(handles[i]->mutex_.native_handle());
++          int result = pthread_mutex_trylock(native_mutex);
++          if (result == 0 || result == EOWNERDEAD) {
++            if (result == EOWNERDEAD) {
++              pthread_mutex_consistent(native_mutex);
++            }
++            locks.emplace_back(handles[i]->mutex_, std::adopt_lock);
++          } else {
++            all_locked = false;
+             break;
+           }
+-          if (first_signaled == std::numeric_limits<size_t>::max()) {
+-            first_signaled = i;
++#else
++          locks.emplace_back(handles[i]->mutex_, std::try_to_lock);
++          if (!locks.back().owns_lock()) {
++            all_locked = false;
++            break;
+           }
++#endif
+         }
+-        condition_met = all_signaled;
+-      } else {
++
++        if (!all_locked) {
++          locks.clear();
++          std::this_thread::yield();
++          continue;
++        }
++
++        bool all_signaled = true;
+         for (size_t i = 0; i < handles.size(); ++i) {
+-          if (handles[i]->signaled()) {
+-            first_signaled = i;
+-            condition_met = true;
++          if (!handles[i]->signaled()) {
++            all_signaled = false;
+             break;
+           }
+         }
+-      }
+-
+-      if (condition_met) {
+-        if (wait_all) {
++        if (all_signaled) {
+           for (size_t i = 0; i < handles.size(); ++i) {
+             handles[i]->post_execution();
+           }
+-        } else {
+-          handles[first_signaled]->post_execution();
++          locks.clear();
++          return std::make_pair<WaitResult, size_t>(WaitResult::kSuccess, 0);
+         }
+-        return std::make_pair(WaitResult::kSuccess, first_signaled);
+-      }
+ 
+-      locks.clear();
++        locks.clear();
++      }
+ 
+       auto now = std::chrono::steady_clock::now();
+       if (now >= end_time) {
+         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
+       }
+ 
+-      if (timeout == std::chrono::milliseconds::max()) {
+-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+-      } else {
+-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - now);
+-        auto sleep_time = std::min(remaining, std::chrono::milliseconds(1));
+-        std::this_thread::sleep_for(sleep_time);
++      // Backstop only. A signal wakes this immediately; the interval bounds how
++      // long a wait can hang if some signal path forgets to notify. Kept in
++      // nanoseconds: rounded down to milliseconds, the rest of a short wait
++      // became zero and the loop spun until the deadline.
++      constexpr std::chrono::nanoseconds kRescanBackstop = std::chrono::milliseconds(5);
++      auto wait_time = kRescanBackstop;
++      if (timeout != std::chrono::milliseconds::max()) {
++        wait_time = std::min(kRescanBackstop,
++                             std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - now));
++      }
++      std::unique_lock<std::mutex> wait_lock(wait_any_mutex());
++      if (wait_any_generation() == generation_before_scan) {
++        wait_any_cond().wait_for(wait_lock, wait_time);
+       }
+     }
+   }
+@@ -446,6 +539,9 @@ class PosixConditionBase {
+   inline virtual void post_execution() = 0;
+   std::condition_variable cond_;
+   std::mutex mutex_;
++  // How many multi-handle waits are currently scanning this handle. Read by
++  // NotifyWaitAny to decide whether a signal is worth waking them for.
++  std::atomic<uint32_t> multi_wait_refs_{0};
+ };
+ 
+ // There really is no native POSIX handle for a single wait/signal construct
+@@ -466,6 +562,7 @@ class PosixCondition<Event> : public PosixConditionBase {
+     auto lock = std::unique_lock<std::mutex>(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyWaitAny();
+     return true;
+   }
+ 
+@@ -503,6 +600,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+     }
+     count_ += release_count;
+     cond_.notify_all();
++    NotifyWaitAny();
+     return true;
+   }
+ 
+@@ -511,6 +609,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
+   inline void post_execution() override {
+     count_--;
+     cond_.notify_all();
++    NotifyWaitAny();
+   }
+   uint32_t count_;
+   const uint32_t maximum_count_;
+@@ -535,6 +634,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
+       // Free to be acquired by another thread
+       if (count_ == 0) {
+         cond_.notify_all();
++        NotifyWaitAny();
+       }
+       return true;
+     }
+@@ -567,6 +667,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
+     std::lock_guard<std::mutex> lock(mutex_);
+     signal_ = true;
+     cond_.notify_all();
++    NotifyWaitAny();
+     return true;
+   }
+ 
+@@ -901,6 +1002,9 @@ class PosixCondition<Thread> : public PosixConditionBase {
+     if (result != 0) {
+       REXSYS_WARN("QueueUserCallback: signal delivery failed ({})", result);
+     }
++    // The signal alone does not reliably break a multi-handle scan's sleep, and
++    // no handle it watches has changed, so nothing else would wake it.
++    PosixConditionBase::NotifyWaitAnyUnconditional();
+   }
+ 
+   bool DispatchQueuedUserCallbacks() {
+@@ -995,6 +1099,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
+       exit_code_ = exit_code;
+       signaled_ = true;
+       cond_.notify_all();
++      NotifyWaitAny();
+     }
+     if (is_current_thread) {
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -1465,6 +1570,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+     thread->handle_.exit_code_ = 0;
+     thread->handle_.signaled_ = true;
+     thread->handle_.cond_.notify_all();
++    thread->handle_.NotifyWaitAny();
+   }
+ 
+   current_thread_ = nullptr;
+diff --git a/src/graphics/fnc_swap_counter.cpp b/src/graphics/fnc_swap_counter.cpp
+index 23197c8..22fab70 100644
+--- a/src/graphics/fnc_swap_counter.cpp
++++ b/src/graphics/fnc_swap_counter.cpp
+@@ -11,6 +11,8 @@ std::atomic<uint64_t> g_swaps{0};
+ 
+ #ifdef _WIN32
+ extern "C" __declspec(dllexport) uint64_t fnc_gpu_swap_count() {
++#else
++extern "C" __attribute__((visibility("default"))) uint64_t fnc_gpu_swap_count() {
++#endif
+   return rex::graphics::fncperf::g_swaps.load(std::memory_order_relaxed);
+ }
+-#endif
+diff --git a/src/core/clock.cpp b/src/core/clock.cpp
+index ae72b7a..b85f747 100644
+--- a/src/core/clock.cpp
++++ b/src/core/clock.cpp
+@@ -73,13 +73,21 @@ uint64_t UpdateGuestClock() {
+ 
+   std::unique_lock<std::mutex> lock(tick_mutex_, std::defer_lock);
+   if (lock.try_lock()) {
++    // The host time has to be read with the lock held. Read before it, as it
++    // was, a thread that another one overtook between its reading and the
++    // lock found a "last" value newer than its own, added nothing and then
++    // moved "last" back to its older reading - so the next update counted the
++    // time in between a second time. Guest time ran fast by however long
++    // threads were delayed at that point, which on a busy phone is a lot: the
++    // game sped up in bursts and its clock ran ahead.
++    host_tick_count = Clock::QueryHostTickCount();
+     // Translate host tick count to guest tick count.
+-    uint64_t host_tick_delta =
+-        host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
+-    last_host_tick_count_ = host_tick_count;
+-    uint64_t guest_tick_delta =
+-        host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
+-    last_guest_tick_count_ += guest_tick_delta;
++    if (host_tick_count > last_host_tick_count_) {
++      uint64_t host_tick_delta = host_tick_count - last_host_tick_count_;
++      last_host_tick_count_ = host_tick_count;
++      last_guest_tick_count_ +=
++          host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
++    }
+     return last_guest_tick_count_;
+   } else {
+     // Wait until another thread has finished updating the clock.

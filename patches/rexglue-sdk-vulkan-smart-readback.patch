@@ -1,0 +1,91 @@
+# "smart" resolve readback for the Vulkan backend: the same tracker
+# rexglue-sdk.patch adds to the Direct3D 12 backend, so clothing and skin
+# textures the game builds on the GPU and reads on the CPU work on Vulkan too.
+# Applied after rexglue-sdk.patch and rexglue-sdk-posix-vulkan.patch.
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 696ff48..1e61557 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -455,7 +455,21 @@ class VulkanCommandProcessor : public CommandProcessor {
+   };
+   void EvictOldReadbackBuffers(std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map);
+   static constexpr uint32_t kReadbackBufferSizeIncrement = 16 * 1024 * 1024;
+-  static constexpr size_t kMaxReadbackBuffers = 256;
++  static constexpr size_t kMaxReadbackBuffers = 512;  // smart readback: one pair per pass
++  // "smart" readback (as in the D3D12 backend): number of resolves per frame
++  // to each (address, length). A key whose per-frame count stayed the same for
++  // readback_resolve_smart_frames frames is "steady": each of its per-frame
++  // occurrences is read one frame late from its own buffer pair (or not copied
++  // at all with readback_resolve_smart_skip_steady). Anything else, such as
++  // textures the game builds once and reads on the CPU, is read back
++  // synchronously.
++  struct ReadbackResolveTracker {
++    uint64_t frame = 0;
++    uint32_t count = 0;
++    uint32_t count_prev = 0;
++    uint32_t steady_frames = 0;
++  };
++  std::unordered_map<uint64_t, ReadbackResolveTracker> readback_resolve_trackers_;
+   static constexpr uint64_t kReadbackBufferEvictionAgeFrames = 60;
+   static inline uint32_t AlignReadbackBufferSize(uint32_t size) {
+     if (size < 1 * 1024 * 1024) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 001f36b..7acb165 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -4474,6 +4474,32 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+ 
+   bool is_scaled = texture_cache_->IsDrawResolutionScaled();
+   uint64_t resolve_key = MakeReadbackResolveKey(written_address, written_length);
++  bool smart_delayed = false;
++  if (readback_mode == ReadbackResolveMode::kSmart) {
++    ReadbackResolveTracker& t = readback_resolve_trackers_[resolve_key];
++    if (t.frame != frame_current_) {
++      bool adjacent = t.frame + 1 == frame_current_;
++      if (adjacent && t.count && t.count == t.count_prev) {
++        ++t.steady_frames;
++      } else {
++        t.steady_frames = 0;
++      }
++      t.count_prev = adjacent ? t.count : 0;
++      t.count = 0;
++      t.frame = frame_current_;
++    }
++    uint32_t occurrence = t.count++;
++    int32_t smart_frames = REXCVAR_GET(readback_resolve_smart_frames);
++    smart_delayed = smart_frames >= 0 && occurrence < 8 && occurrence < t.count_prev &&
++                    t.steady_frames >= uint32_t(smart_frames);
++    if (smart_delayed && REXCVAR_GET(readback_resolve_smart_skip_steady)) {
++      return true;
++    }
++    // Physical addresses are below 0x20000000, so key bits 61-63 are free: one
++    // buffer pair per per-frame occurrence, so the delayed read of pass k is
++    // last frame's pass k.
++    resolve_key ^= uint64_t(occurrence < 7 ? occurrence : 7) << 61;
++  }
+   ReadbackBuffer& readback = readback_buffers_[resolve_key];
+   readback.last_used_frame = frame_current_;
+   uint32_t write_index = readback.current_index;
+@@ -4650,7 +4676,8 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+ 
+   bool use_delayed_sync =
+-      readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome;
++      readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome ||
++      (readback_mode == ReadbackResolveMode::kSmart && smart_delayed);
+   uint32_t read_index = write_index;
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+@@ -4691,6 +4718,12 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+ 
+ void VulkanCommandProcessor::EvictOldReadbackBuffers(
+     std::unordered_map<uint64_t, ReadbackBuffer>& buffer_map) {
++  if (!readback_resolve_trackers_.empty() && frame_current_ > kReadbackBufferEvictionAgeFrames) {
++    uint64_t tracker_floor = frame_current_ - kReadbackBufferEvictionAgeFrames;
++    for (auto it = readback_resolve_trackers_.begin(); it != readback_resolve_trackers_.end();) {
++      it = it->second.frame < tracker_floor ? readback_resolve_trackers_.erase(it) : std::next(it);
++    }
++  }
+   if (buffer_map.empty()) {
+     return;
+   }

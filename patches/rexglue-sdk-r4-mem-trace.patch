@@ -1,0 +1,31 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+index 8684edab..271699c8 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_memory.cpp
+@@ -173,8 +173,13 @@ u32 NtAllocateVirtualMemory_entry(mapped_u32 base_addr_ptr, mapped_u32 region_si
+   }
+   if (!address) {
+     // Failed - assume no memory available.
++    REXKRNL_INFO("[R4-MEM] NtAllocateVirtualMemory FAILED base={:#x} size={:#x} type={:#x}",
++                 input_base, adjusted_size, (uint32_t)alloc_type);
+     return X_STATUS_NO_MEMORY;
+   }
++  if (adjusted_size >= 0x4000) {
++    REXKRNL_INFO("[R4-MEM] NtAllocateVirtualMemory size={:#x} -> {:#x}", adjusted_size, address);
++  }
+ 
+   // Zero memory, if needed.
+   if (address && !(alloc_type & X_MEM_NOZERO)) {
+@@ -400,8 +405,12 @@ u32 MmAllocatePhysicalMemoryEx_entry(u32 flags, u32 region_size, u32 protect_bit
+   if (!heap->AllocRange(heap_min_addr, heap_max_addr, adjusted_size, adjusted_alignment,
+                         allocation_type, protect, top_down, &base_address)) {
+     // Failed - assume no memory available.
++    REXKRNL_INFO("[R4-MEM] MmAllocatePhysicalMemoryEx FAILED size={:#x} align={:#x} prot={:#x}",
++                 adjusted_size, adjusted_alignment, (uint32_t)protect_bits);
+     return 0;
+   }
++  REXKRNL_INFO("[R4-MEM] MmAllocatePhysicalMemoryEx size={:#x} align={:#x} -> {:#x}", adjusted_size,
++               adjusted_alignment, base_address);
+   REXKRNL_IMPORT_RESULT("MmAllocatePhysicalMemoryEx", "addr={:#x}", base_address);
+ 
+   return base_address;

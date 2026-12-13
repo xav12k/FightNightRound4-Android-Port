@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Boxing glove, drawn for FNC Reborn. Same artwork as docs/icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- cuff -->
+    <path
+        android:fillColor="#F4F1EA"
+        android:strokeColor="#141414"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M44,66L70,66L69,82Q69,85 66,85L48,85Q45,85 45,82Z" />
+    <!-- glove body -->
+    <path
+        android:fillColor="#D11A22"
+        android:strokeColor="#141414"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M38,62C32,46 35,27 54,22C71,18 83,30 82,45C81,56 77,63 71,67L44,68C41,67 39,65 38,62Z" />
+    <!-- thumb -->
+    <path
+        android:fillColor="#A9121A"
+        android:strokeColor="#141414"
+        android:strokeWidth="2.4"
+        android:strokeLineJoin="round"
+        android:strokeLineCap="round"
+        android:pathData="M37,50C35,43 41,39 46,42C51,45 55,54 57,61C58,66 55,68 51,68L44,68C40,66 37,58 37,50Z" />
+    <!-- knuckle seam -->
+    <path
+        android:strokeColor="#8E0F15"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M50,31C58,27 70,29 76,37" />
+    <!-- cuff stripe -->
+    <path
+        android:fillColor="#D11A22"
+        android:pathData="M45,74L69,74L69,78L45,78Z" />
+    <!-- highlight -->
+    <path
+        android:strokeColor="#FF8A8F"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M55,27C61,25 67,26 71,29" />
+</vector>

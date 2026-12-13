@@ -1,0 +1,86 @@
+name: Build Round 4 APK
+
+# Public repo, owner-triggered only. It builds the Round 4 APK from code the
+# owner generated on their own phone from their own disc. That code lives in a
+# PRIVATE repository and is read with a token stored as the secret R4_TOKEN.
+# The APK and the build log are uploaded to a release in that PRIVATE repository.
+# Nothing derived from the game is written to this public repository or its logs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: xav12k/FightNightRound4-Android
+  PRIVATE_BRANCH: r4-build
+
+jobs:
+  apk:
+    if: github.repository_owner == 'xav12k' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch generated code from the private repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ env.PRIVATE_BRANCH }}
+          token: ${{ secrets.R4_TOKEN }}
+          path: priv
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache unzip curl openjdk-17-jdk-headless
+      - name: Place generated code (no listing)
+        run: |
+          mkdir -p build
+          test -f priv/r4-generated/sources.cmake
+          cp -r priv/r4-generated build/generated
+          # same patches and scripts as the public repo; the private branch only supplies code + key
+          echo "run_number=${{ github.run_number }}" >> "$GITHUB_ENV"
+      - name: Restore downloads (SDK source, Android SDK/NDK, Gradle)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/rexglue-sdk
+            build/.sdk-submodules
+            build/android
+          key: deps-r4-${{ hashFiles('scripts/prepare-sdk.sh', 'scripts/install-android-sdk.sh', 'patches/*') }}
+      - name: SDK source and patches
+        run: scripts/prepare-sdk.sh > "$RUNNER_TEMP/sdk.log" 2>&1 || { tail -5 "$RUNNER_TEMP/sdk.log"; exit 1; }
+      - name: Android SDK and NDK
+        run: scripts/install-android-sdk.sh > "$RUNNER_TEMP/ndk.log" 2>&1 || { tail -5 "$RUNNER_TEMP/ndk.log"; exit 1; }
+      - name: Build APK (output kept out of this public log)
+        env:
+          JOBS: 4
+        run: |
+          unset ANDROID_SDK_ROOT
+          { cat priv/r4-signing/signing.properties; echo "storeFile=$GITHUB_WORKSPACE/priv/r4-signing/r4.jks"; } > "$RUNNER_TEMP/sign.properties"
+          export FNC_SIGNING_PROPERTIES="$RUNNER_TEMP/sign.properties"
+          if scripts/build-android.sh release > "$RUNNER_TEMP/build.log" 2>&1; then
+            echo "build ok"
+          else
+            echo "build FAILED (log uploaded to the private repo)"
+            exit 1
+          fi
+      - name: Upload build log to the private repo on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.R4_TOKEN }}
+        run: |
+          [ -f "$RUNNER_TEMP/build.log" ] || exit 0
+          gzip -c "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/build-${{ github.run_number }}.log.gz"
+          gh release create "r4-log-${{ github.run_number }}" "$RUNNER_TEMP/build-${{ github.run_number }}.log.gz" \
+            --repo "$PRIVATE_REPO" --prerelease --title "Round 4 build log ${{ github.run_number }}" --notes "Failed build log"
+      - name: Publish APK to the private repo (never to this public repo)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.R4_TOKEN }}
+        run: |
+          TAG="r4-apk-p${{ github.run_number }}"
+          gh release create "$TAG" dist/*.apk --repo "$PRIVATE_REPO" --prerelease \
+            --title "Round 4 APK (private) $TAG" --notes "Private build from phone-generated code. Do not share."
+          echo "Published $TAG to the private repo"

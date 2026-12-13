@@ -1,0 +1,30 @@
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index 3f1a8520..8e37d727 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -172,6 +172,7 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
+     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
+   } else {
+     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
++    REXKRNL_INFO("[R4-IO] open '{}' -> handle={:#x}", target_path, handle);
+   }
+   return result;
+ }
+@@ -216,6 +217,9 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+       result = file->Read(buffer.guest_address(), buffer_length,
+                           byte_offset_ptr ? static_cast<uint64_t>(*byte_offset_ptr) : -1,
+                           &bytes_read, apc_context.guest_address());
++      REXKRNL_INFO("[R4-IO] read handle={:#x} len={} off={} -> {:#x} got={}", (uint32_t)file_handle,
++                   (uint32_t)buffer_length, byte_offset_ptr ? (int64_t)byte_offset : -1,
++                   (uint32_t)result, bytes_read);
+       if (io_status_block) {
+         io_status_block->status = result;
+         io_status_block->information = bytes_read;
+@@ -578,6 +582,7 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
+   if (file) {
+     // X_FILE_DIRECTORY_INFORMATION dir_info = {0};
+     result = file->QueryDirectory(file_info_ptr, length, name, restart_scan != 0);
++    REXKRNL_INFO("[R4-IO] querydir pattern='{}' restart={} -> {:#x}", name, restart_scan, (uint32_t)result);
+     if (XSUCCEEDED(result)) {
+       info = length;
+     }

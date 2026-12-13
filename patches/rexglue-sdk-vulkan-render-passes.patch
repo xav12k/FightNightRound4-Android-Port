@@ -1,0 +1,807 @@
+# Fewer render passes on the Vulkan backend, for tile-based (phone) GPUs, where
+# every pass reloads and stores the whole framebuffer, and tools to see where a
+# slow GPU spends a frame. Applied after rexglue-sdk-fsr1.patch, before
+# rexglue-sdk-android.patch.
+#   - shared memory: pages whose contents have not changed since their last
+#     upload are not uploaded again (vulkan_shared_memory_skip_unchanged).
+#     Guest memory is invalidated in blocks of many pages, so in a fight four
+#     of five uploads were unchanged data, and each ended the render pass:
+#     about 280 passes per frame before, about 135 after.
+#   - counters of render passes, draws, submissions, resolves and transfer
+#     draws, and of resolve readbacks by kind, exported as fnc_gpu_counters
+#     for the game's [FNC-PERF] log line.
+#   - vulkan_gpu_timing: GPU time per kind of render pass from timestamp
+#     queries, logged every 250 frames.
+#   - vulkan_frames_in_flight: how far the CPU may run ahead of the GPU (input
+#     lag when the GPU is the slower side); 2 by default on Android.
+#   - a log line for every render target created (size, samples, format).
+#   - vulkan_fence_poll: the zero-timeout fence polls between frames can be
+#     switched off, and are off on Android: on a Turnip driver each one slept
+#     for about 5 ms with the GPU idle, more than half of every frame. The
+#     presenter's submission tracker then leaves its two newest submissions
+#     unasked for the same reason.
+diff --git a/include/rex/graphics/fnc_gpu_counters.h b/include/rex/graphics/fnc_gpu_counters.h
+new file mode 100644
+index 0000000..dccb3c5
+--- /dev/null
++++ b/include/rex/graphics/fnc_gpu_counters.h
+@@ -0,0 +1,30 @@
++// FNC Reborn: counts of what the GPU backend does, for the [FNC-PERF] line in
++// the game's log (render passes, draws and submissions per frame say more
++// about a slow frame on a phone's tile-based GPU than its frame time does).
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace rex::graphics::fncperf {
++
++enum Counter : uint32_t {
++  kRenderPasses,   // host render passes begun
++  kDraws,          // guest draw calls
++  kSubmissions,    // command buffers submitted to the host GPU
++  kCopies,         // guest resolves (IssueCopy)
++  kTransferDraws,  // draws that move render target contents between host images
++  // Resolves by what happened to their copy back to guest memory:
++  kReadbackSync,     // copied at once (the GPU is waited for)
++  kReadbackDelayed,  // last frame's copy used
++  kReadbackSkipped,  // not copied (smart mode, repeated every frame)
++  kCounterCount,
++};
++
++extern std::atomic<uint64_t> g_counters[kCounterCount];  // fnc_swap_counter.cpp
++
++inline void Count(Counter counter) {
++  g_counters[counter].fetch_add(1, std::memory_order_relaxed);
++}
++
++}  // namespace rex::graphics::fncperf
+diff --git a/include/rex/graphics/vulkan/command_processor.h b/include/rex/graphics/vulkan/command_processor.h
+index 1e61557..977bb9a 100644
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -743,6 +743,38 @@ class VulkanCommandProcessor : public CommandProcessor {
+ 
+   static constexpr uint32_t kMaxOcclusionQueries = 8192;
+   VkQueryPool occlusion_query_pool_ = VK_NULL_HANDLE;
++
++  // vulkan_gpu_timing: GPU time per kind of render pass, from timestamps
++  // written wherever a pass begins or ends. One block of queries per frame,
++  // read back when the block comes round again, by which time the frame that
++  // used it is known to be complete.
++  static constexpr uint32_t kGpuTimingQueriesPerFrame = 1024;
++  static constexpr uint32_t kGpuTimingFrameSlots = kMaxFramesInFlight + 1;
++  void GpuTimingMark(const char* what, uint32_t width, uint32_t height);
++  void GpuTimingCollect(uint32_t slot);
++  void GpuTimingShutdown();
++  struct GpuTimingFrame {
++    uint64_t frame = UINT64_MAX;
++    std::vector<uint32_t> labels;  // of the stretch that starts at each query
++  };
++  struct GpuTimingTotal {
++    uint64_t nanoseconds = 0;
++    uint64_t count = 0;
++  };
++  VkQueryPool gpu_timing_query_pool_ = VK_NULL_HANDLE;
++  bool gpu_timing_unavailable_ = false;
++  double gpu_timing_period_ns_ = 1.0;
++  GpuTimingFrame gpu_timing_frames_[kGpuTimingFrameSlots];
++  std::vector<std::string> gpu_timing_label_names_;
++  std::unordered_map<std::string, uint32_t> gpu_timing_label_ids_;
++  std::vector<GpuTimingTotal> gpu_timing_totals_;
++  uint64_t gpu_timing_span_ns_ = 0;
++  // Time this thread spent in the driver waiting for or asking about fences.
++  uint64_t fence_await_ns_ = 0;
++  uint32_t fence_await_calls_ = 0;
++  uint64_t fence_poll_ns_ = 0;
++  uint32_t fence_poll_calls_ = 0;
++  uint32_t gpu_timing_frames_collected_ = 0;
+   VkBuffer occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
+   VkDeviceMemory occlusion_query_readback_memory_ = VK_NULL_HANDLE;
+   uint32_t occlusion_query_readback_memory_type_ = UINT32_MAX;
+diff --git a/include/rex/graphics/vulkan/deferred_command_buffer.h b/include/rex/graphics/vulkan/deferred_command_buffer.h
+index 9d2a848..f9d3f19 100644
+--- a/include/rex/graphics/vulkan/deferred_command_buffer.h
++++ b/include/rex/graphics/vulkan/deferred_command_buffer.h
+@@ -16,6 +16,7 @@
+ #include <vector>
+ 
+ #include <rex/assert.h>
++#include <rex/graphics/fnc_gpu_counters.h>
+ #include <rex/math.h>
+ #include <rex/ui/vulkan/api.h>
+ 
+@@ -34,6 +35,7 @@ class DeferredCommandBuffer {
+   // render_pass_begin->pNext of all barriers must be null.
+   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
+                             VkSubpassContents contents) {
++    fncperf::Count(fncperf::kRenderPasses);
+     assert_null(render_pass_begin->pNext);
+     size_t arguments_size = sizeof(ArgsVkBeginRenderPass);
+     uint32_t clear_value_count = render_pass_begin->clearValueCount;
+@@ -273,6 +275,15 @@ class DeferredCommandBuffer {
+     args.query_count = query_count;
+   }
+ 
++  void CmdVkWriteTimestamp(VkPipelineStageFlagBits pipeline_stage, VkQueryPool query_pool,
++                           uint32_t query) {
++    auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
++        WriteCommand(Command::kVkWriteTimestamp, sizeof(ArgsVkWriteTimestamp)));
++    args.pipeline_stage = pipeline_stage;
++    args.query_pool = query_pool;
++    args.query = query;
++  }
++
+   // pNext of all barriers must be null.
+   void CmdVkPipelineBarrier(VkPipelineStageFlags src_stage_mask,
+                             VkPipelineStageFlags dst_stage_mask, VkDependencyFlags dependency_flags,
+@@ -374,6 +385,7 @@ class DeferredCommandBuffer {
+     kVkPipelineBarrier,
+     kVkPushConstants,
+     kVkResetQueryPool,
++    kVkWriteTimestamp,
+     kVkSetBlendConstants,
+     kVkSetDepthBias,
+     kVkSetScissor,
+@@ -526,6 +538,12 @@ class DeferredCommandBuffer {
+     uint32_t query_count;
+   };
+ 
++  struct ArgsVkWriteTimestamp {
++    VkPipelineStageFlagBits pipeline_stage;
++    VkQueryPool query_pool;
++    uint32_t query;
++  };
++
+   struct ArgsVkPipelineBarrier {
+     VkPipelineStageFlags src_stage_mask;
+     VkPipelineStageFlags dst_stage_mask;
+diff --git a/include/rex/graphics/vulkan/shared_memory.h b/include/rex/graphics/vulkan/shared_memory.h
+index 104bdad..26dc68f 100644
+--- a/include/rex/graphics/vulkan/shared_memory.h
++++ b/include/rex/graphics/vulkan/shared_memory.h
+@@ -72,6 +72,14 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
++
++  // What the buffer holds, page by page, as far as it was uploaded from guest
++  // memory (vulkan_shared_memory_skip_unchanged). A page that still equals its
++  // copy is not uploaded again.
++  void InvalidateUploadedCopy(uint32_t start, uint32_t length);
++  uint8_t* uploaded_copy_ = nullptr;
++  std::vector<uint64_t> uploaded_copy_valid_;  // one bit per page
++  std::vector<std::pair<uint32_t, uint32_t>> upload_changed_ranges_;
+ };
+ 
+ }  // namespace rex::graphics::vulkan
+diff --git a/include/rex/ui/flags.h b/include/rex/ui/flags.h
+index fa2ef60..21155ac 100644
+--- a/include/rex/ui/flags.h
++++ b/include/rex/ui/flags.h
+@@ -15,6 +15,7 @@
+ 
+ // Presenter
+ REXCVAR_DECLARE(bool, present_render_pass_clear);
++REXCVAR_DECLARE(bool, vulkan_fence_poll);
+ REXCVAR_DECLARE(bool, present_letterbox);
+ REXCVAR_DECLARE(int32_t, present_safe_area_x);
+ REXCVAR_DECLARE(int32_t, present_safe_area_y);
+diff --git a/include/rex/ui/vulkan/functions/device_1_0.inc b/include/rex/ui/vulkan/functions/device_1_0.inc
+index aa55a4a..d5ca45c 100644
+--- a/include/rex/ui/vulkan/functions/device_1_0.inc
++++ b/include/rex/ui/vulkan/functions/device_1_0.inc
+@@ -25,6 +25,8 @@ XE_UI_VULKAN_FUNCTION(vkCmdEndQuery)
+ XE_UI_VULKAN_FUNCTION(vkCmdPipelineBarrier)
+ XE_UI_VULKAN_FUNCTION(vkCmdPushConstants)
+ XE_UI_VULKAN_FUNCTION(vkCmdResetQueryPool)
++XE_UI_VULKAN_FUNCTION(vkCmdWriteTimestamp)
++XE_UI_VULKAN_FUNCTION(vkGetQueryPoolResults)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetBlendConstants)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetDepthBias)
+ XE_UI_VULKAN_FUNCTION(vkCmdSetScissor)
+diff --git a/src/graphics/fnc_swap_counter.cpp b/src/graphics/fnc_swap_counter.cpp
+index 22fab70..e62af63 100644
+--- a/src/graphics/fnc_swap_counter.cpp
++++ b/src/graphics/fnc_swap_counter.cpp
+@@ -5,8 +5,11 @@
+ #include <atomic>
+ #include <cstdint>
+ 
++#include <rex/graphics/fnc_gpu_counters.h>
++
+ namespace rex::graphics::fncperf {
+ std::atomic<uint64_t> g_swaps{0};
++std::atomic<uint64_t> g_counters[kCounterCount]{};
+ }  // namespace rex::graphics::fncperf
+ 
+ #ifdef _WIN32
+@@ -16,3 +19,18 @@ extern "C" __attribute__((visibility("default"))) uint64_t fnc_gpu_swap_count()
+ #endif
+   return rex::graphics::fncperf::g_swaps.load(std::memory_order_relaxed);
+ }
++
++// Copies up to `count` of the counters in fnc_gpu_counters.h, in enum order,
++// and returns how many there are.
++#ifdef _WIN32
++extern "C" __declspec(dllexport) uint32_t fnc_gpu_counters(uint64_t* out, uint32_t count) {
++#else
++extern "C" __attribute__((visibility("default"))) uint32_t fnc_gpu_counters(uint64_t* out,
++                                                                           uint32_t count) {
++#endif
++  using namespace rex::graphics::fncperf;
++  for (uint32_t i = 0; i < count && i < kCounterCount; ++i) {
++    out[i] = g_counters[i].load(std::memory_order_relaxed);
++  }
++  return kCounterCount;
++}
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 7acb165..22f6813 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -10,6 +10,8 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
+@@ -30,6 +32,8 @@
+ #include <rex/math.h>
+ #include <rex/graphics/util/draw.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/fnc_gpu_counters.h>
++#include <rex/platform.h>
+ #include <rex/graphics/pipeline/shader/shader.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+ #include <rex/graphics/registers.h>
+@@ -47,6 +51,24 @@
+ #include <rex/ui/vulkan/util.h>
+ 
+ // Legacy backend compatibility aliases for shared readback controls.
++// Queued frames are input lag when the GPU is the slower side, as it is on a
++// handheld: three of them at 25 frames per second are 120 ms.
++#if REX_PLATFORM_ANDROID
++#define REX_VULKAN_FRAMES_IN_FLIGHT_DEFAULT 2
++#else
++#define REX_VULKAN_FRAMES_IN_FLIGHT_DEFAULT 3
++#endif
++REXCVAR_DEFINE_INT32(vulkan_frames_in_flight, REX_VULKAN_FRAMES_IN_FLIGHT_DEFAULT, "GPU/Vulkan",
++                     "How many frames the CPU may run ahead of the GPU (1 to 3). Fewer means "
++                     "less input lag when the GPU is the bottleneck, and possibly a slightly "
++                     "lower frame rate.")
++    .range(1, 3);
++
++REXCVAR_DEFINE_BOOL(vulkan_gpu_timing, false, "GPU/Vulkan",
++                    "Measure GPU time per kind of render pass with timestamp queries and log it "
++                    "every few hundred frames (which render targets a slow GPU spends a frame "
++                    "on, and how long it idles)");
++
+ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
+                     "Read render-to-texture results on the CPU")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+@@ -2843,6 +2865,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+ 
+           SwapFramebuffer& swap_framebuffer = swap_framebuffers_[swap_framebuffer_index];
+           swap_framebuffer.last_submission = GetCurrentSubmission();
++          GpuTimingMark("final image (gamma, FXAA) to", guest_output_width, guest_output_height);
+ 
+           VkRenderPassBeginInfo render_pass_begin_info;
+           render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+@@ -3117,6 +3140,7 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
++  GpuTimingMark("draws to", framebuffer->host_extent.width, framebuffer->host_extent.height);
+ 
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachments[xenos::kMaxColorRenderTargets];
+@@ -3191,6 +3215,7 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+ 
+   current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+   current_framebuffer_ = framebuffer;
++  GpuTimingMark("transfer to", framebuffer->host_extent.width, framebuffer->host_extent.height);
+ 
+   if (use_dynamic_rendering) {
+     VkRenderingAttachmentInfo color_attachment = {};
+@@ -3266,6 +3291,137 @@ void VulkanCommandProcessor::EndRenderPass() {
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
+   in_render_pass_ = false;
++  GpuTimingMark("outside passes (copies, resolves)", 0, 0);
++}
++
++void VulkanCommandProcessor::GpuTimingMark(const char* what, uint32_t width, uint32_t height) {
++  if (!REXCVAR_GET(vulkan_gpu_timing) || gpu_timing_unavailable_ || !frame_open_ ||
++      !submission_open_ || in_render_pass_) {
++    return;
++  }
++  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
++  if (gpu_timing_query_pool_ == VK_NULL_HANDLE) {
++    const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++    VkQueryPoolCreateInfo pool_info = {};
++    pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++    pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++    pool_info.queryCount = kGpuTimingQueriesPerFrame * kGpuTimingFrameSlots;
++    if (dfn.vkCreateQueryPool(vulkan_device->device(), &pool_info, nullptr,
++                              &gpu_timing_query_pool_) != VK_SUCCESS) {
++      REXGPU_WARN("vulkan_gpu_timing: could not create the timestamp query pool");
++      gpu_timing_unavailable_ = true;
++      return;
++    }
++    VkPhysicalDeviceProperties properties;
++    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
++        vulkan_device->physical_device(), &properties);
++    gpu_timing_period_ns_ = double(properties.limits.timestampPeriod);
++  }
++  uint32_t slot = uint32_t(frame_current_ % kGpuTimingFrameSlots);
++  GpuTimingFrame& frame = gpu_timing_frames_[slot];
++  if (frame.frame != frame_current_) {
++    GpuTimingCollect(slot);
++    frame.frame = frame_current_;
++    frame.labels.clear();
++    deferred_command_buffer_.CmdVkResetQueryPool(
++        gpu_timing_query_pool_, slot * kGpuTimingQueriesPerFrame, kGpuTimingQueriesPerFrame);
++  }
++  if (frame.labels.size() >= kGpuTimingQueriesPerFrame) {
++    return;
++  }
++  char name[64];
++  if (width) {
++    std::snprintf(name, sizeof(name), "%s %ux%u", what, width, height);
++  } else {
++    std::snprintf(name, sizeof(name), "%s", what);
++  }
++  auto [label, is_new] =
++      gpu_timing_label_ids_.emplace(name, uint32_t(gpu_timing_label_names_.size()));
++  if (is_new) {
++    gpu_timing_label_names_.push_back(name);
++    gpu_timing_totals_.emplace_back();
++  }
++  deferred_command_buffer_.CmdVkWriteTimestamp(
++      VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_timing_query_pool_,
++      slot * kGpuTimingQueriesPerFrame + uint32_t(frame.labels.size()));
++  frame.labels.push_back(label->second);
++}
++
++void VulkanCommandProcessor::GpuTimingCollect(uint32_t slot) {
++  GpuTimingFrame& frame = gpu_timing_frames_[slot];
++  if (frame.labels.size() < 2) {
++    return;
++  }
++  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  static std::vector<uint64_t> times;
++  times.resize(frame.labels.size());
++  // Not waited for: a frame whose timestamps are not all there is left out.
++  if (dfn.vkGetQueryPoolResults(vulkan_device->device(), gpu_timing_query_pool_,
++                                slot * kGpuTimingQueriesPerFrame, uint32_t(times.size()),
++                                times.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
++                                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
++    return;
++  }
++  for (size_t i = 0; i + 1 < times.size(); ++i) {
++    if (times[i + 1] < times[i]) {
++      continue;
++    }
++    GpuTimingTotal& total = gpu_timing_totals_[frame.labels[i]];
++    total.nanoseconds += uint64_t(double(times[i + 1] - times[i]) * gpu_timing_period_ns_);
++    ++total.count;
++  }
++  if (times.back() >= times.front()) {
++    gpu_timing_span_ns_ += uint64_t(double(times.back() - times.front()) * gpu_timing_period_ns_);
++  }
++  if (++gpu_timing_frames_collected_ < 250) {
++    return;
++  }
++  std::vector<uint32_t> order(gpu_timing_totals_.size());
++  for (uint32_t i = 0; i < order.size(); ++i) {
++    order[i] = i;
++  }
++  std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) {
++    return gpu_timing_totals_[a].nanoseconds > gpu_timing_totals_[b].nanoseconds;
++  });
++  const double frames = double(gpu_timing_frames_collected_);
++  std::string text;
++  for (size_t i = 0; i < order.size() && i < 16; ++i) {
++    const GpuTimingTotal& total = gpu_timing_totals_[order[i]];
++    if (!total.count) {
++      break;
++    }
++    char item[128];
++    std::snprintf(item, sizeof(item), " | %.2f ms %s (%.1f times)",
++                  double(total.nanoseconds) / 1e6 / frames,
++                  gpu_timing_label_names_[order[i]].c_str(), double(total.count) / frames);
++    text += item;
++  }
++  REXGPU_INFO("GPU time per frame over {} frames: {:.1f} ms from the first to the last mark{}",
++              gpu_timing_frames_collected_, double(gpu_timing_span_ns_) / 1e6 / frames, text);
++  REXGPU_INFO("Fence waits per frame: {:.2f} ms in {:.1f} blocking waits, {:.2f} ms in {:.1f} "
++              "zero-timeout polls",
++              double(fence_await_ns_) / 1e6 / frames, double(fence_await_calls_) / frames,
++              double(fence_poll_ns_) / 1e6 / frames, double(fence_poll_calls_) / frames);
++  fence_await_ns_ = fence_poll_ns_ = 0;
++  fence_await_calls_ = fence_poll_calls_ = 0;
++  for (GpuTimingTotal& total : gpu_timing_totals_) {
++    total = GpuTimingTotal();
++  }
++  gpu_timing_span_ns_ = 0;
++  gpu_timing_frames_collected_ = 0;
++}
++
++void VulkanCommandProcessor::GpuTimingShutdown() {
++  if (gpu_timing_query_pool_ != VK_NULL_HANDLE) {
++    const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
++    vulkan_device->functions().vkDestroyQueryPool(vulkan_device->device(), gpu_timing_query_pool_,
++                                                  nullptr);
++    gpu_timing_query_pool_ = VK_NULL_HANDLE;
++  }
++  for (GpuTimingFrame& frame : gpu_timing_frames_) {
++    frame = GpuTimingFrame();
++  }
+ }
+ 
+ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
+@@ -3593,6 +3749,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
++  fncperf::Count(fncperf::kDraws);
+ 
+   const RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+@@ -4385,6 +4542,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+ #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
++  fncperf::Count(fncperf::kCopies);
+ 
+   if (!BeginSubmission(true)) {
+     return false;
+@@ -4493,6 +4651,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+     smart_delayed = smart_frames >= 0 && occurrence < 8 && occurrence < t.count_prev &&
+                     t.steady_frames >= uint32_t(smart_frames);
+     if (smart_delayed && REXCVAR_GET(readback_resolve_smart_skip_steady)) {
++      fncperf::Count(fncperf::kReadbackSkipped);
+       return true;
+     }
+     // Physical addresses are below 0x20000000, so key bits 61-63 are free: one
+@@ -4678,6 +4837,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
+   bool use_delayed_sync =
+       readback_mode == ReadbackResolveMode::kFast || readback_mode == ReadbackResolveMode::kSome ||
+       (readback_mode == ReadbackResolveMode::kSmart && smart_delayed);
++  fncperf::Count(use_delayed_sync ? fncperf::kReadbackDelayed : fncperf::kReadbackSync);
+   uint32_t read_index = write_index;
+   if (use_delayed_sync) {
+     read_index = 1 - write_index;
+@@ -4833,6 +4993,7 @@ void VulkanCommandProcessor::ShutdownOcclusionQueryResources() {
+   if (occlusion_query_pool_ != VK_NULL_HANDLE) {
+     dfn.vkDestroyQueryPool(device, occlusion_query_pool_, nullptr);
+   }
++  GpuTimingShutdown();
+ 
+   occlusion_query_pool_ = VK_NULL_HANDLE;
+   occlusion_query_readback_buffer_ = VK_NULL_HANDLE;
+@@ -5003,9 +5164,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+     // defined by vkQueueSubmit additionally include in the first
+     // synchronization scope all commands that occur earlier in submission
+     // order."
++    auto await_start = std::chrono::steady_clock::now();
+     VkResult wait_result =
+         dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),
+                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
++    fence_await_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                    std::chrono::steady_clock::now() - await_start)
++                                    .count());
++    ++fence_await_calls_;
+     if (wait_result == VK_SUCCESS) {
+       fences_awaited += await_submission - submission_completed_;
+     } else {
+@@ -5018,9 +5184,15 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+   // Check how far into the submissions the GPU currently is, in order because
+   // submission themselves can be executed out of order, but Xenia serializes
+   // that for simplicity.
+-  while (fences_awaited < fences_total) {
++  const bool poll_fences = REXCVAR_GET(vulkan_fence_poll);
++  while (poll_fences && fences_awaited < fences_total) {
++    auto poll_start = std::chrono::steady_clock::now();
+     VkResult fence_status =
+         dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
++    fence_poll_ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                   std::chrono::steady_clock::now() - poll_start)
++                                   .count());
++    ++fence_poll_calls_;
+     if (fence_status != VK_SUCCESS) {
+       if (fence_status == VK_ERROR_DEVICE_LOST) {
+         device_lost_ = true;
+@@ -5142,8 +5314,15 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+   // resources early) and specifically for frames (not to queue too many), and
+   // await the availability of the current frame. Also check whether the device
+   // is still available, and whether the await was successful.
++  // closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] is the frame
++  // kMaxFramesInFlight ago; the entries after it are the more recent ones.
++  uint32_t frames_in_flight = uint32_t(
++      std::clamp(REXCVAR_GET(vulkan_frames_in_flight), int32_t(1), int32_t(kMaxFramesInFlight)));
+   uint64_t await_submission =
+-      is_opening_frame ? closed_frame_submissions_[frame_current_ % kMaxFramesInFlight] : 0;
++      is_opening_frame
++          ? closed_frame_submissions_[(frame_current_ + (kMaxFramesInFlight - frames_in_flight)) %
++                                      kMaxFramesInFlight]
++          : 0;
+   CheckSubmissionFenceAndDeviceLoss(await_submission);
+   if (device_lost_ || submission_completed_ < await_submission) {
+     return false;
+@@ -5342,6 +5521,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     }
+ 
+     EndRenderPass();
++    // What follows this mark is the next submission's start: mostly the time
++    // the GPU had nothing to do.
++    GpuTimingMark("between submissions (GPU idle)", 0, 0);
+ 
+     pipeline_cache_->EndSubmission();
+ 
+@@ -5450,6 +5632,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     {
+       ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+           vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
++      fncperf::Count(fncperf::kSubmissions);
+       submit_result = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, fence);
+     }
+     if (submit_result != VK_SUCCESS) {
+diff --git a/src/graphics/vulkan/deferred_command_buffer.cpp b/src/graphics/vulkan/deferred_command_buffer.cpp
+index b49e033..54d1af0 100644
+--- a/src/graphics/vulkan/deferred_command_buffer.cpp
++++ b/src/graphics/vulkan/deferred_command_buffer.cpp
+@@ -272,6 +272,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+                                 args.query_count);
+       } break;
+ 
++      case Command::kVkWriteTimestamp: {
++        auto& args = *reinterpret_cast<const ArgsVkWriteTimestamp*>(stream);
++        dfn.vkCmdWriteTimestamp(command_buffer, args.pipeline_stage, args.query_pool, args.query);
++      } break;
++
+       case Command::kVkSetBlendConstants: {
+         auto& args = *reinterpret_cast<const ArgsVkSetBlendConstants*>(stream);
+         dfn.vkCmdSetBlendConstants(command_buffer, args.blend_constants);
+@@ -373,6 +378,7 @@ void DeferredCommandBuffer::CmdVkPipelineBarrier(
+ }
+ 
+ void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering_info) {
++  fncperf::Count(fncperf::kRenderPasses);
+   assert_null(rendering_info->pNext);
+ 
+   size_t arguments_size =
+diff --git a/src/graphics/vulkan/render_target_cache.cpp b/src/graphics/vulkan/render_target_cache.cpp
+index 0298f06..f2af602 100644
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -24,6 +24,7 @@
+ #include <rex/assert.h>
+ #include <rex/cvar.h>
+ #include <rex/graphics/flags.h>
++#include <rex/graphics/fnc_gpu_counters.h>
+ #include <rex/graphics/pipeline/shader/spirv_builder.h>
+ #include <rex/graphics/pipeline/shader/spirv_translator.h>
+ #include <rex/graphics/pipeline/texture/cache.h>
+@@ -2072,6 +2073,12 @@ RenderTargetCache::RenderTarget* VulkanRenderTargetCache::CreateRenderTarget(Ren
+   }
+   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write, 0, nullptr);
+ 
++  // Rare (a game uses a handful), and the sizes and sample counts say where
++  // a slow GPU spends a frame.
++  REXGPU_INFO("VulkanRenderTarget: created {}x{} {}xMSAA {} {} render target",
++              image_create_info.extent.width, image_create_info.extent.height,
++              uint32_t(image_create_info.samples), key.is_depth ? "depth" : "color",
++              key.GetFormatName());
+   return new VulkanRenderTarget(key, *this, image, memory, view_depth_color, view_depth_stencil,
+                                 view_stencil, view_srgb, view_color_transfer_separate,
+                                 descriptor_set_index_transfer_source);
+@@ -5269,6 +5276,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
+               command_buffer.CmdVkSetStencilWriteMask(VK_STENCIL_FACE_FRONT_AND_BACK,
+                                                       transfer_stencil_bit);
+             }
++            fncperf::Count(fncperf::kTransferDraws);
+             command_buffer.CmdVkDraw(transfer_vertex_count, 1, 0, 0);
+           }
+         }
+diff --git a/src/graphics/vulkan/shared_memory.cpp b/src/graphics/vulkan/shared_memory.cpp
+index 6788214..d2e5d35 100644
+--- a/src/graphics/vulkan/shared_memory.cpp
++++ b/src/graphics/vulkan/shared_memory.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+@@ -27,6 +28,13 @@ REXCVAR_DEFINE_BOOL(vulkan_sparse_shared_memory, true, "GPU/Vulkan",
+                     "Use sparse shared memory on Vulkan")
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_shared_memory_skip_unchanged, true, "GPU/Vulkan",
++                    "Do not upload pages of guest memory again whose contents have not changed. "
++                    "Guest memory is invalidated in large blocks, so most pages of an upload "
++                    "are unchanged, and every upload in the middle of a frame ends the render "
++                    "pass, which is expensive on tile-based (phone) GPUs. Keeps a copy of the "
++                    "uploaded memory on the CPU side.");
++
+ namespace rex::graphics::vulkan {
+ 
+ VulkanSharedMemory::VulkanSharedMemory(VulkanCommandProcessor& command_processor,
+@@ -170,6 +178,9 @@ bool VulkanSharedMemory::Initialize() {
+ }
+ 
+ void VulkanSharedMemory::Shutdown(bool from_destructor) {
++  std::free(uploaded_copy_);
++  uploaded_copy_ = nullptr;
++  uploaded_copy_valid_.clear();
+   upload_buffer_pool_.reset();
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
+@@ -201,6 +212,11 @@ void VulkanSharedMemory::Use(Usage usage, std::pair<uint32_t, uint32_t> written_
+   written_range.first = std::min(written_range.first, kBufferSize);
+   written_range.second = std::min(written_range.second, kBufferSize - written_range.first);
+   assert_true(usage != Usage::kRead || !written_range.second);
++  if (usage != Usage::kTransferDestination && written_range.second) {
++    // The GPU is about to write here (a resolve, memexport): the copy of what
++    // was uploaded no longer describes these pages.
++    InvalidateUploadedCopy(written_range.first, written_range.second);
++  }
+   if (last_usage_ != usage || last_written_range_.second) {
+     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+     VkAccessFlags src_access_mask, dst_access_mask;
+@@ -268,11 +284,72 @@ bool VulkanSharedMemory::AllocateSparseHostGpuMemoryRange(uint32_t offset_alloca
+   return true;
+ }
+ 
++void VulkanSharedMemory::InvalidateUploadedCopy(uint32_t start, uint32_t length) {
++  if (uploaded_copy_valid_.empty() || !length) {
++    return;
++  }
++  uint32_t page_first = start >> page_size_log2();
++  uint32_t page_last = (start + (length - 1)) >> page_size_log2();
++  for (uint32_t page = page_first; page <= page_last; ++page) {
++    uploaded_copy_valid_[page >> 6] &= ~(uint64_t(1) << (page & 63));
++  }
++}
++
+ bool VulkanSharedMemory::UploadRanges(
+-    const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges) {
+-  if (upload_page_ranges.empty()) {
++    const std::vector<std::pair<uint32_t, uint32_t>>& all_upload_page_ranges) {
++  if (all_upload_page_ranges.empty()) {
+     return true;
+   }
++  // Leave out the pages that still hold what was uploaded last time. Guest
++  // memory becomes invalid in blocks of many pages when one of them is written
++  // to, so this is most of them, and an upload that turns out empty no longer
++  // ends the render pass.
++  const std::vector<std::pair<uint32_t, uint32_t>>* filtered_ranges = &all_upload_page_ranges;
++  if (REXCVAR_GET(vulkan_shared_memory_skip_unchanged)) {
++    const uint32_t page_size = uint32_t(1) << page_size_log2();
++    if (!uploaded_copy_) {
++      // Zero pages from the allocator: only the pages that get uploaded ever
++      // take up memory.
++      uploaded_copy_ = static_cast<uint8_t*>(std::calloc(kBufferSize, 1));
++      uploaded_copy_valid_.assign((kBufferSize >> page_size_log2()) / 64 + 1, 0);
++    }
++    if (uploaded_copy_) {
++      upload_changed_ranges_.clear();
++      for (const auto& upload_range : all_upload_page_ranges) {
++        // Valid (and watched for writes again) before anything is read, as
++        // in the upload below: a write that lands after this point makes the
++        // page invalid again instead of being missed.
++        MakeRangeValid(upload_range.first << page_size_log2(),
++                       upload_range.second << page_size_log2(), false);
++        for (uint32_t page = upload_range.first; page < upload_range.first + upload_range.second;
++             ++page) {
++          const uint8_t* guest = memory().TranslatePhysical(page << page_size_log2());
++          uint8_t* copy = uploaded_copy_ + (size_t(page) << page_size_log2());
++          uint64_t& valid_bits = uploaded_copy_valid_[page >> 6];
++          const uint64_t valid_bit = uint64_t(1) << (page & 63);
++          if ((valid_bits & valid_bit) && !std::memcmp(guest, copy, page_size)) {
++            continue;
++          }
++          std::memcpy(copy, guest, page_size);
++          valid_bits |= valid_bit;
++          if (!upload_changed_ranges_.empty() &&
++              upload_changed_ranges_.back().first + upload_changed_ranges_.back().second == page) {
++            ++upload_changed_ranges_.back().second;
++          } else {
++            upload_changed_ranges_.emplace_back(page, 1);
++          }
++        }
++      }
++      if (upload_changed_ranges_.empty()) {
++        return true;
++      }
++      filtered_ranges = &upload_changed_ranges_;
++    }
++  }
++  // With the copy in use, the upload is made from it and not from guest memory
++  // a second time, so that the copy is exactly what the buffer holds.
++  const bool upload_from_copy = filtered_ranges == &upload_changed_ranges_;
++  const std::vector<std::pair<uint32_t, uint32_t>>& upload_page_ranges = *filtered_ranges;
+   // upload_page_ranges are sorted, use them to determine the range for the
+   // ordering barrier.
+   Use(Usage::kTransferDestination,
+@@ -300,10 +377,17 @@ bool VulkanSharedMemory::UploadRanges(
+         successful = false;
+         break;
+       }
+-      MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size), false);
+-      std::memcpy(upload_buffer_mapping,
+-                  memory().TranslatePhysical(upload_range_start << page_size_log2()),
+-                  upload_buffer_size);
++      if (upload_from_copy) {
++        std::memcpy(upload_buffer_mapping,
++                    uploaded_copy_ + (size_t(upload_range_start) << page_size_log2()),
++                    upload_buffer_size);
++      } else {
++        MakeRangeValid(upload_range_start << page_size_log2(), uint32_t(upload_buffer_size),
++                       false);
++        std::memcpy(upload_buffer_mapping,
++                    memory().TranslatePhysical(upload_range_start << page_size_log2()),
++                    upload_buffer_size);
++      }
+       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
+         assert_true(upload_buffer_previous != VK_NULL_HANDLE);
+         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,
+diff --git a/src/ui/vulkan/vulkan_submission_tracker.cpp b/src/ui/vulkan/vulkan_submission_tracker.cpp
+index 07a07b2..ecaf434 100644
+--- a/src/ui/vulkan/vulkan_submission_tracker.cpp
++++ b/src/ui/vulkan/vulkan_submission_tracker.cpp
+@@ -12,9 +12,28 @@
+ #include <cstdint>
+ 
+ #include <rex/assert.h>
++#include <rex/cvar.h>
++#include <rex/platform.h>
++#include <rex/ui/flags.h>
+ #include <rex/ui/vulkan/submission_tracker.h>
+ #include <rex/ui/vulkan/util.h>
+ 
++// The presenter and the GPU backend ask, with a zero timeout, which
++// submissions have finished, to free their resources early. On a Mesa Turnip
++// driver for Adreno (KGSL) each such question about a submission still in
++// flight (vkGetFenceStatus as much as vkWaitForFences) put the thread to sleep
++// for about 5 ms, several times a frame, with the GPU idle meanwhile: more
++// than half of a 40 ms frame. Without the questions, completion is learnt
++// from the blocking waits, which is all it is needed for.
++#if REX_PLATFORM_ANDROID
++#define REX_VULKAN_FENCE_POLL_DEFAULT false
++#else
++#define REX_VULKAN_FENCE_POLL_DEFAULT true
++#endif
++REXCVAR_DEFINE_BOOL(vulkan_fence_poll, REX_VULKAN_FENCE_POLL_DEFAULT, "GPU/Vulkan",
++                    "Ask the driver between frames which submissions have completed (zero-timeout "
++                    "fence checks). Off on Android, where a Turnip driver sleeps in them.");
++
+ namespace rex {
+ namespace ui {
+ namespace vulkan {
+@@ -71,10 +90,16 @@ void VulkanSubmissionTracker::FenceAcquisition::SubmissionFailedOrDropped() {
+ }
+ 
+ uint64_t VulkanSubmissionTracker::UpdateAndGetCompletedSubmission() {
+-  if (!fences_pending_.empty()) {
++  // Without vulkan_fence_poll, the newest submissions are not asked about:
++  // they are the ones likely to be still in flight, and asking about those is
++  // what sleeps. What this returns then lags by that many submissions, which
++  // only delays the release of resources; anything that needs to know for
++  // certain uses AwaitSubmissionCompletion.
++  const size_t unasked = REXCVAR_GET(vulkan_fence_poll) ? 0 : 2;
++  if (fences_pending_.size() > unasked) {
+     const VulkanDevice::Functions& dfn = vulkan_device_->functions();
+     const VkDevice device = vulkan_device_->device();
+-    while (!fences_pending_.empty()) {
++    while (fences_pending_.size() > unasked) {
+       const std::pair<uint64_t, VkFence>& pending_pair = fences_pending_.front();
+       assert_true(pending_pair.first > submission_completed_on_gpu_);
+       if (dfn.vkGetFenceStatus(device, pending_pair.second) != VK_SUCCESS) {

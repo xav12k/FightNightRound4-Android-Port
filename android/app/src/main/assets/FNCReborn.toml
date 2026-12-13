@@ -1,0 +1,47 @@
+# FNC Reborn settings (Android). Created once in the FNCReborn folder and never
+# overwritten, so your changes are kept.
+
+gpu_plugin = "xenos"
+gpu_backend = "vulkan"
+log_level = "info"
+log_file = "@HOME@/FNCReborn.log"
+
+# Frame rate cap: 30 (original), 60, 120 or 144; in-between values such as 40 or
+# 50 work too and look smoother than a 60 the device cannot hold.
+vsync = false
+fullscreen = true
+resolution_scale = 1       # 1 = 720p, 2 = 1440p internal resolution
+# Frames the game may prepare ahead of the GPU (1 to 3). Fewer means less
+# input lag; more means a steadier frame rate.
+vulkan_frames_in_flight = 2
+swap_post_effect = "fxaa"
+# How the picture is scaled to the screen: "fsr" (FidelityFX Super Resolution 1,
+# sharper), "cas" (sharpening only) or "bilinear" (plain, cheapest).
+present_effect = "fsr"
+
+# Graphics fixes Fight Night needs (leave these alone).
+gpu_allow_invalid_fetch_constants = true
+use_fuzzy_alpha_epsilon = true
+gamma_render_target_as_unorm16 = true
+native_2x_msaa = false
+readback_resolve = "smart"
+readback_resolve_smart_skip_steady = false
+primitive_processor_cache_min_indices = 1000000
+
+# Texture cache in MB, sized for a handheld that shares memory with the GPU.
+texture_cache_memory_limit_soft = 1024
+texture_cache_memory_limit_hard = 2048
+
+# Seconds between [FNC-PERF] lines in FNCReborn.log: frame rate, memory and
+# the busiest threads. 0 switches them off.
+fnc_perf_log = 10
+# Profiler: every 10 seconds, [FNC-PROF] lines name the game functions the
+# busiest threads spend their time in. For bug reports; costs a little speed.
+fnc_profile = false
+
+# Controller buttons, set from Controls in the launcher: game=physical pairs,
+# for example "a=b,b=a,x=y,y=x" for the Nintendo button layout.
+pad_button_map = ""
+
+# Player camera: Back/Select on the controller switches between the TV camera
+# and a camera behind your boxer.

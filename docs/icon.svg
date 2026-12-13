@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <!-- FNC Reborn Android icon: boxing glove. Same artwork as android/app/src/main/res/drawable/ic_launcher_*.xml -->
+  <rect width="108" height="108" fill="#141414"/>
+  <circle cx="54" cy="54" r="34" fill="#F2C14E"/>
+  <g stroke="#141414" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M44,66 L70,66 L69,82 Q69,85 66,85 L48,85 Q45,85 45,82 Z" fill="#F4F1EA"/>
+    <path d="M38,62 C32,46 35,27 54,22 C71,18 83,30 82,45 C81,56 77,63 71,67 L44,68 C41,67 39,65 38,62 Z" fill="#D11A22"/>
+    <path d="M37,50 C35,43 41,39 46,42 C51,45 55,54 57,61 C58,66 55,68 51,68 L44,68 C40,66 37,58 37,50 Z" fill="#A9121A"/>
+    <path d="M50,31 C58,27 70,29 76,37" fill="none" stroke="#8E0F15" stroke-width="2"/>
+  </g>
+  <path d="M45,74 L69,74 L69,78 L45,78 Z" fill="#D11A22"/>
+  <path d="M55,27 C61,25 67,26 71,29" fill="none" stroke="#FF8A8F" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

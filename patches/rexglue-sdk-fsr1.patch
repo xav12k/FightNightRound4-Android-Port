@@ -1,0 +1,24 @@
+# Build option REXGLUE_ENABLE_FSR1: the CAS and FSR 1 output effects
+# (present_effect = "cas" / "fsr") without the FidelityFX SDK. Their shaders
+# ship with the SDK; only FSR 2 and 3 need the FidelityFX runtime.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b3cdf5..24275b2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -21,6 +21,16 @@ project(ReXGlue
+ option(REXGLUE_BUILD_TESTS       "Build PPC instruction and unit tests" OFF)
+ option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
+ option(REXGLUE_ENABLE_FIDELITYFX "Enable optional AMD FidelityFX integration (experimental)" OFF)
++option(REXGLUE_ENABLE_FSR1
++    "Enable the CAS and FSR 1 output effects, which only need the bundled shaders (no FidelityFX SDK)"
++    OFF)
++if(REXGLUE_ENABLE_FSR1)
++    # The same switch the FidelityFX integration uses, without the SDK's
++    # runtime: FSR 2 and 3 stay unavailable. Global, because it changes types
++    # in presenter.h that every library has to agree on; a program built
++    # against the SDK has to define it too.
++    add_compile_definitions(REX_HAS_FIDELITYFX_SDK=1)
++endif()
+ option(REXGLUE_ENABLE_TRACY                "Enable Tracy profiler integration" ON)
+ option(REXGLUE_ENABLE_PERF_COUNTERS        "Enable lightweight perf counter registry and overlay" ON)
+ # Propagate profiling defines globally (compiled out in Release)

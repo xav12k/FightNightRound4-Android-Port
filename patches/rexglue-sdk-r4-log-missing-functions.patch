@@ -1,0 +1,48 @@
+--- a/src/system/function_dispatcher.cpp	2026-12-11 12:50:32.892223981 +0000
++++ b/src/system/function_dispatcher.cpp	2026-12-11 12:50:32.930439987 +0000
+@@ -23,6 +23,9 @@
+ #include <rex/system/function_dispatcher.h>
+ #include <rex/system/thread_state.h>
+ 
++#include <mutex>
++#include <unordered_set>
++
+ namespace rex::runtime {
+ 
+ namespace {
+@@ -34,9 +37,33 @@
+ 
+ }  // namespace
+ 
++// DEBUG (Round 4 bring-up): instead of aborting, log every distinct missing indirect-call
++// target once and return 0, so one run can reveal many addresses that must be added to the
++// manifest. The game may misbehave after a skip. Remove this patch once the list is complete.
+ static void InvalidFunctionTrap(PPCContext& ctx, uint8_t* /*base*/) {
+-  REX_FATAL("Call to invalid or unregistered function at guest address 0x{:08X}",
+-            ctx.last_indirect_target);
++  static std::mutex mu;
++  static std::unordered_set<uint32_t> seen;
++  static uint32_t total = 0;
++  const uint32_t target = static_cast<uint32_t>(ctx.last_indirect_target);
++  bool first, give_up;
++  uint32_t total_now, distinct_now;
++  {
++    std::lock_guard<std::mutex> lock(mu);
++    first = seen.insert(target).second;
++    total_now = ++total;
++    distinct_now = static_cast<uint32_t>(seen.size());
++    give_up = total_now >= 300 || distinct_now >= 40;
++  }
++  if (first) {
++    REXLOG_ERROR("[R4-MISSING] invalid or unregistered function at guest address 0x{:08X}",
++                 target);
++  }
++  if (give_up) {
++    // Too many skipped calls (likely a loop): stop; the [R4-MISSING] lines list everything found.
++    REX_FATAL("[R4-MISSING] giving up after {} skipped calls, {} distinct targets; last 0x{:08X}",
++              total_now, distinct_now, target);
++  }
++  ctx.r3.u64 = 0;
+ }
+ 
+ PPCFunc* ResolveIndirectFunction(uint32_t guest_address) {
