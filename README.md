@@ -1,12 +1,5 @@
 <p align="center"><img src="docs/icon.png" width="128" alt="FNC Reborn Android icon"></p>
 
-> **Fight Night Round 4 port (work in progress).** This repository also builds an
-> Android port of Fight Night Round 4 using the same approach. It contains no game
-> code or data. You generate the recompiled code yourself, on your own device, from
-> your own disc. The build workflow reads that code from the owner's private
-> repository and publishes the APK only there.
-
-
 # FNC Reborn Android
 
 An unofficial Android (ARM64) port of **Fight Night Champion** (Xbox 360,
