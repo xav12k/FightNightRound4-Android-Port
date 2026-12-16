@@ -599,6 +599,16 @@ final class LauncherBridge {
                         Math.min(64, Math.max(8, frames / 128)));
                 break;
             }
+            case "audioMode":
+                GameSettings.set(activity, GameSettings.AUDIO_CHANNELS,
+                        value.equals("surround") ? 6 : value.equals("auto") ? 0 : 2);
+                break;
+            case "audioPace":
+                GameSettings.setFlag(activity, GameSettings.AUDIO_PACED, Boolean.parseBoolean(value));
+                break;
+            case "audioLowLat":
+                GameSettings.setFlag(activity, GameSettings.AUDIO_LOW_LATENCY, Boolean.parseBoolean(value));
+                break;
             case "touch":
                 GameActivity.setTouchControls(activity, value.equals("always")
                         ? GameActivity.TOUCH_ON : value.equals("off")

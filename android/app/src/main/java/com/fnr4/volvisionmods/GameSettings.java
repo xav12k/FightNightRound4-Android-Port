@@ -26,6 +26,9 @@ final class GameSettings {
     static final String AUDIO_DUMP_SECONDS = "audio_dump_seconds";
     static final String AUDIO_BUFFER = "audio_device_sample_frames";
     static final String AUDIO_QUEUE = "audio_maxqframes";
+    static final String AUDIO_CHANNELS = "audio_device_channels";
+    static final String AUDIO_PACED = "audio_paced";
+    static final String AUDIO_LOW_LATENCY = "audio_low_latency";
     static final String GPU_TIMING = "vulkan_gpu_timing";
 
     private GameSettings() {}
