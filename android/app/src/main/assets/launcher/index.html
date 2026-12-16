@@ -562,7 +562,7 @@ document.addEventListener('keydown',e=>{
   if(k==='ArrowLeft'||(arc()&&k==='ArrowUp')) sel(sIdx-1); else if(k==='ArrowRight'||(arc()&&k==='ArrowDown')) sel(sIdx+1); else if(k==='Enter'||k===' ') openPage(CARDS[sIdx].id,true); else if(k==='y') openPage('extras'); else return;
   e.preventDefault();
 });
-document.addEventListener('click',e=>{ if(!page) return; const t=e.target; if(t.closest('#pn')||t.closest('.fc')||t.closest('.ai')||t.closest('#toast')||t.closest('.chip')) return; closePage(); });
+document.addEventListener('click',e=>{ if(!page) return; const t=e.target; if(!t.isConnected) return; if(t.closest('#pn')||t.closest('.fc')||t.closest('.ai')||t.closest('#toast')||t.closest('.chip')) return; closePage(); });
 /* ======================= dust + clock + status ======================= */
 (function(){ if(matchMedia('(prefers-reduced-motion: reduce)').matches) return; const c=$('fx'),x=c.getContext('2d'),P=[];
  function s(){return{x:Math.random()*1088,y:Math.random()*540,vx:(Math.random()-.5)*.25,vy:-.1-Math.random()*.3,r:.5+Math.random()*1.4,l:0,m:200+Math.random()*250}}
