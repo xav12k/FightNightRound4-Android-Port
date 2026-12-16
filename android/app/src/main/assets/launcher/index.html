@@ -176,7 +176,7 @@ function save(k){ LS('fn_settings',JSON.stringify(ST)); if(k) call('setSetting',
 let GAME=Object.assign({chosen:DEMO,type:DEMO?'iso':'',name:DEMO?'Fight Night Round 4 (ISO)':'',path:''},J(LS('fn_game'),{}),J(call('getGameInfo'),{}));
 let SETUP=J(call('getSetupStatus'),null);
 function setup(){ const s=SETUP||{}; return {game:s.game!=null?!!s.game:!!GAME.chosen, code:s.code!=null?!!s.code:(DEMO&&!!GAME.chosen), graphics:s.graphics!=null?!!s.graphics:true, codeInfo:s.codeInfo||'', gfxInfo:s.gfxInfo||''}; }
-function ready(){ const s=setup(); return s.game&&s.code&&s.graphics; }
+function ready(){ const s=setup(); return s.game&&s.code; }
 let SAVE=J(call('getSaveInfo'),null) || (DEMO?{hasSave:true,slot:'Career save 3',ago:'2h ago'}:{hasSave:false});
 let DRIVERS=J(call('getDrivers'),null) || [{id:'system',name:'System driver',info:'Built-in'},{id:'turnip-25.1',name:'Turnip 25.1',info:'Adreno 6xx / 7xx'}];
 let NEWS=J(call('getNews'),null) || ['+ Cover Flow launcher','+ Drag-to-move touch controls','+ GPU info and Turnip drivers'];
@@ -213,7 +213,6 @@ const PAGES={
    hdr('Checklist'),
    info('GAME CHOSEN',()=>[s.game?'DONE':'PICK YOUR GAME',s.game?1:0],'','files'),
    info('GAME CODE READY',()=>[s.code?'DONE':'PREPARE THE CODE',s.code?1:0],'','files'),
-   info('GRAPHICS OK',()=>[s.graphics?'DONE':(s.gfxInfo||'CHECK GPU & DRIVER'),s.graphics?1:0],'','gpu'),
  ];}},
  files:{ic:'folder',t:'FILES',d:'Pick your game',v:0,rows:()=>{ const s=setup(); return [
    hdr('Disc image'),
@@ -315,7 +314,7 @@ function buildFlow(){
 }
 function refreshHome(){
   const s=setup();
-  $('chips').innerHTML=[['GAME',s.game,'files'],['CODE',s.code,'files'],['GRAPHICS',s.graphics,'gpu']].map(c=>`<div class="chip" data-p="${c[2]}"><span><i class="dt ${c[1]?'':'no'}"></i>${c[0]}</span></div>`).join('');
+  $('chips').innerHTML=[['GAME',s.game,'files'],['CODE',s.code,'files']].map(c=>`<div class="chip" data-p="${c[2]}"><span><i class="dt ${c[1]?'':'no'}"></i>${c[0]}</span></div>`).join('');
   document.querySelectorAll('#chips .chip').forEach(e=>e.onclick=()=>{ if(!busy&&!level) openPage(e.dataset.p); });
   document.querySelectorAll('.fc').forEach((e,i)=>e.classList.toggle('warn',CARDS[i].id==='play'&&!ready()));
   $('fpsov').style.display=ST.fpsMeter?'block':'none';
@@ -505,7 +504,7 @@ function edKey(k){ const b=LAYOUT[edSel];
 window.onScanProgress=p=>{ progress(true,null,p); };
 window.onGameStatus=json=>{ const g=J(json,null); if(!g) return; GAME=Object.assign({},GAME,g); LS('fn_game',JSON.stringify(GAME)); SETUP=J(call('getSetupStatus'),SETUP); if(SETUP&&DEMO) SETUP.game=GAME.chosen;
   toast(GAME.chosen?'Game found ✓':'Game not found'); if(page==='files'){ prow=PAGES.files.rows(); progress(false,GAME.chosen?'Now press PREPARE GAME CODE.':'Not found. Pick the ISO or folder yourself.'); drawRows(); } refreshHome(); };
-window.onSetupStatus=json=>{ const s=J(json,null); if(!s) return; SETUP=s; if(page==='files'){ prow=PAGES.files.rows(); progress(false,s.codeInfo||(s.code?'Game code ready ✓':'Game code not ready')); drawRows(); } else if(page) { prow=PAGES[page].rows(); drawRows(); } toast(s.game&&s.code&&s.graphics?'Setup complete ✓':'Setup updated'); refreshHome(); };
+window.onSetupStatus=json=>{ const s=J(json,null); if(!s) return; SETUP=s; if(page==='files'){ prow=PAGES.files.rows(); progress(false,s.codeInfo||(s.code?'Game code ready ✓':'Game code not ready')); drawRows(); } else if(page) { prow=PAGES[page].rows(); drawRows(); } toast(s.game&&s.code?'Setup complete ✓':'Setup updated'); refreshHome(); };
 window.onSaveStatus=(what,ok)=>{ ok=ok===true||ok==='true'; toast(ok?(what==='export'?'Saves exported ✓':'Saves imported ✓'):'Failed: '+what); SAVE=J(call('getSaveInfo'),SAVE); if(page==='extras'){ prow=PAGES.extras.rows(); drawRows(); } refreshHome(); };
 window.onDrivers=json=>{ const d=J(json,null); if(d){ DRIVERS=d; if(page==='gpu'){ prow=PAGES.gpu.rows(); drawRows(); } toast('Drivers updated'); refreshHome(); } };
 window.onLogs=setLogs;
@@ -517,7 +516,6 @@ function play(){
   if(busy) return;
   const s=setup();
   if(!s.game||!s.code){ toast(!s.game?'Step 1: pick your game':'Step 2: prepare the game code'); openPage('files'); return; }
-  if(!s.graphics){ toast('Graphics not ready: check GPU & driver'); openPage('gpu'); return; }
   busy=true; $('blsv').innerHTML=ic('bell','#F2C14E',200,1.2); $('launch').classList.remove('on'); void $('launch').offsetWidth; $('launch').classList.add('on');
   const msgs=['ROUND 4 · LOADING…','BUILDING SHADERS…','GLOVES UP…']; let k=0; $('ltx').textContent=msgs[0];
   const t=setInterval(()=>{ if(++k<msgs.length) $('ltx').textContent=msgs[k]; },600);
