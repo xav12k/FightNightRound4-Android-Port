@@ -228,9 +228,17 @@ public class GameActivity extends SDLActivity {
         fpsView.setTextSize(18);
         int pad = (int) (8 * getResources().getDisplayMetrics().density);
         fpsView.setPadding(pad, pad / 2, pad, pad / 2);
-        addContentView(fpsView, new FrameLayout.LayoutParams(
+        fpsView.setBackgroundColor(0x99000000);
+        fpsView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        // Inside the picture (the game is 16:9 and centered), not in the black side bars.
+        android.util.DisplayMetrics screen = getResources().getDisplayMetrics();
+        int bar = Math.max(0, (screen.widthPixels - screen.heightPixels * 16 / 9) / 2);
+        FrameLayout.LayoutParams where = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.START));
+                Gravity.TOP | Gravity.START);
+        where.leftMargin = bar + pad * 2;
+        where.topMargin = pad * 2;
+        addContentView(fpsView, where);
         handler.postDelayed(this::updateFps, FPS_INTERVAL_MS);
     }
 
