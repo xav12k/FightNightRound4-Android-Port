@@ -1,4 +1,4 @@
-// Tap sound: a short synthesized click on every touch, no audio files needed.
+// Tap sound: a short synthesized click, only when a setting, card or button is pressed.
 (function () {
   var ctx = null;
   function tap() {
@@ -18,5 +18,9 @@
       osc.start(t); osc.stop(t + 0.09);
     } catch (e) {}
   }
-  document.addEventListener('pointerdown', tap, true);
+  var HIT = '.rw, .bigw, .fc, .chip, .cx, .cr, .ai, .sg > div, .tr, .tg, .bt, .padt > div';
+  document.addEventListener('pointerdown', function (e) {
+    var t = e.target;
+    if (t && t.closest && t.closest(HIT)) tap();
+  }, true);
 })();
