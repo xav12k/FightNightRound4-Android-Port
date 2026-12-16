@@ -95,18 +95,18 @@ final class LauncherBridge {
     // The launcher shows these values until the user changes them, so the game
     // has to start with the same ones.
     private void applyDefaultsOnce() {
-        if (LauncherSettings.text(activity, "defaults_applied", null) != null) {
+        if (LauncherSettings.text(activity, "defaults_v2", null) != null) {
             return;
         }
         try {
-            GameSettings.set(activity, GameSettings.FRAMES_IN_FLIGHT, 3);
-            GameSettings.setText(activity, GameSettings.READBACK, "careful");
+            GameSettings.set(activity, GameSettings.FRAMES_IN_FLIGHT, 2);
+            GameSettings.setText(activity, GameSettings.READBACK, "smart");
             GameSettings.setText(activity, GameSettings.PRESENT_EFFECT, "fsr");
         } catch (IOException e) {
             return;
         }
         GameActivity.setTouchControls(activity, GameActivity.TOUCH_ON);
-        LauncherSettings.put(activity, "defaults_applied", "1");
+        LauncherSettings.put(activity, "defaults_v2", "1");
     }
 
     // ---- 1. pick the game ---------------------------------------------------
@@ -576,7 +576,7 @@ final class LauncherBridge {
                 break;
             case "texRead":
                 GameSettings.setText(activity, GameSettings.READBACK,
-                        value.equals("off") ? "fast" : value.equals("always") ? "full" : "careful");
+                        value.equals("off") ? "fast" : value.equals("always") ? "full" : "smart");
                 break;
             case "turnip":
                 GpuDriver.setTurnipMode(activity,

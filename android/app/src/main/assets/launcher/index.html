@@ -167,10 +167,10 @@ addEventListener('load',fit); fit(); setTimeout(fit,300); setTimeout(fit,1000); 
 function stageXY(e){ const r=$('s').getBoundingClientRect(); return {x:(e.clientX-r.left)/SCALE, y:(e.clientY-r.top)/SCALE}; }
 
 /* ======================= state ======================= */
-const DEF={preset:'balanced',fps:30,res:'1280x720',upscale:'fsr-sharp',queue:3,texRead:'careful',turnip:'auto',fpsMeter:false,perfHints:true,
+const DEF={preset:'balanced',fps:30,res:'1280x720',upscale:'fsr-sharp',queue:2,texRead:'careful',turnip:'auto',fpsMeter:false,perfHints:true,
   audioOut:'aaudio',audioBuf:43,volume:80,keepAwake:true,touch:'always',vibration:true,tsize:100,topacity:85,recordAudio:'off',profiler:false,lang:'English',driver:'system',autoBackup:true,
   cStamina:false,cGloves:false,cHeal:false,cCuts:false,cSlow:false,cPower:false};
-const PRESETS={fast:{res:'960x540',fps:30,upscale:'fsr-sharp',queue:2},balanced:{res:'1280x720',fps:30,upscale:'fsr-sharp',queue:3}};
+const PRESETS={fast:{res:'960x540',fps:30,upscale:'fsr-sharp',queue:2},balanced:{res:'1280x720',fps:30,upscale:'fsr-sharp',queue:2}};
 let ST=Object.assign({},DEF,J(LS('fn_settings'),{}));
 function save(k){ LS('fn_settings',JSON.stringify(ST)); if(k) call('setSetting',k,ST[k]); }
 let GAME=Object.assign({chosen:DEMO,type:DEMO?'iso':'',name:DEMO?'Fight Night Round 4 (ISO)':'',path:''},J(LS('fn_game'),{}),J(call('getGameInfo'),{}));
