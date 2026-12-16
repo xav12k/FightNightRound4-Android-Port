@@ -575,8 +575,12 @@ final class LauncherBridge {
                         Math.max(1, Math.min(3, Integer.parseInt(value))));
                 break;
             case "texRead":
+                // "off" is the fast mode of the FNC Reborn Android launcher: smart readback that
+                // skips buffers the game resolves the same way every frame (about a quarter
+                // less GPU-thread work; fighters or ropes can vanish for a moment).
                 GameSettings.setText(activity, GameSettings.READBACK,
-                        value.equals("off") ? "fast" : value.equals("always") ? "full" : "smart");
+                        value.equals("always") ? "full" : "smart");
+                GameSettings.setFlag(activity, GameSettings.READBACK_SKIP, value.equals("off"));
                 break;
             case "turnip":
                 GpuDriver.setTurnipMode(activity,

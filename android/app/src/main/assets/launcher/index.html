@@ -255,7 +255,7 @@ const PAGES={
    selr('res','Rendering resolution','',[O('640x360','640 x 360','Fastest'),O('960x540','960 x 540','Fast'),O('1280x720','1280 x 720','The original'),O('1600x900','1600 x 900','Sharper, slower'),O('1920x1080','1920 x 1080','Sharpest, needs a fast phone')]),
    selr('upscale','Upscaling','',[O('off','Off','No upscaling'),O('fsr-soft','FSR 1 (soft)','Smooth edges'),O('fsr-sharp','FSR 1 (sharp)','Crisp edges')]),
    selr('queue','Frames queued for the GPU','',[O(1,'1','Least input lag, may stutter'),O(2,'2','Balanced'),O(3,'3','Smoothest, most input lag')]),
-   selr('texRead','Texture readback','',[O('off','off','Fastest, some effects may break'),O('careful','careful','Default'),O('always','always','Most accurate, slower')]),
+   selr('texRead','Texture readback','',[O('off','fast','Less CPU work · fighters or ropes may vanish briefly'),O('careful','careful','Default'),O('always','always','Most accurate, slower')]),
    selr('turnip','Turnip rendering','Only for a Mesa Turnip driver',[O('auto','automatic'),O('on','on'),O('off','off')]),
    tog('fpsMeter','Frame rate counter','show FPS while playing'),
    tog('perfHints','Performance hints','Asks Android for higher clocks when frames run late'),
