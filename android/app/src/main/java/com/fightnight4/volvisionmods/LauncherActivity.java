@@ -7,7 +7,6 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -22,7 +21,24 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        CrashReport.install(this);
+        String earlier = CrashReport.pending(this);
+        if (earlier != null) {
+            CrashReport.show(this, earlier, this::start);
+            return;
+        }
+        start();
+    }
+
+    private void start() {
+        try {
+            build();
+        } catch (Throwable t) {
+            CrashReport.show(this, CrashReport.text(t), null);
+        }
+    }
+
+    private void build() {
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.BLACK));
         getWindow().getAttributes().layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
@@ -87,25 +103,35 @@ public final class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        web.onResume();
-        bridge.onResumed();
+        if (web != null) {
+            web.onResume();
+            bridge.onResumed();
+        }
     }
 
     @Override
     protected void onPause() {
-        web.onPause();
+        if (web != null) {
+            web.onPause();
+        }
         super.onPause();
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        web.evaluateJavascript("if(window.onBack)onBack()", null);
+        if (web != null) {
+            web.evaluateJavascript("if(window.onBack)onBack()", null);
+        } else {
+            finish();
+        }
     }
 
     @Override
     protected void onDestroy() {
-        web.destroy();
+        if (web != null) {
+            web.destroy();
+        }
         super.onDestroy();
     }
 
@@ -113,7 +139,7 @@ public final class LauncherActivity extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
-        if (uri == null) {
+        if (uri == null || bridge == null) {
             return;
         }
         switch (request) {
