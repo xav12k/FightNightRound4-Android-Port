@@ -21,6 +21,11 @@ void Start(const void* func_mappings);  // src/fnc_sampler.cpp
 namespace fnc_perf {
 void Start();  // src/fnc_perf_log.cpp ([FNC-PERF] lines in the log)
 }
+#if defined(__ANDROID__)
+namespace fnc_android {
+void RecordSdlThread();  // src/fnc_android_jni.cpp
+}
+#endif
 namespace rex::ui { class ImGuiDrawer; class Window; }
 namespace fnc_fps {
 void Install(rex::ui::ImGuiDrawer* drawer, rex::ui::Window* window);  // src/fnc_fps_overlay.cpp (F1 FPS, F11 windowed)
@@ -38,7 +43,11 @@ class FncApp : public rex::ReXApp {
   }
 
   // Override virtual hooks for customization:
-  // void OnPostInitLogging() override {}
+  void OnPostInitLogging() override {
+#if defined(__ANDROID__)
+    fnc_android::RecordSdlThread();
+#endif
+  }
   // void OnPreSetup(rex::RuntimeConfig& config) override {}
   // void OnLoadXexImage(std::string& xex_image) override {}
   // void OnPostLoadXexImage() override {}
@@ -49,7 +58,7 @@ class FncApp : public rex::ReXApp {
     fnc_perf::Start();
   }
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
-    if (window()) window()->SetTitle("FNC Reborn");
+    if (window()) window()->SetTitle("Fight Night Round 4");
     fnc_fps::Install(drawer, window());
   }
   // std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override;

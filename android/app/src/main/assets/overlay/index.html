@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,height=device-height,initial-scale=1,maximum-scale=1,minimum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Fight Night Round 4 touch controls</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;background:transparent;touch-action:none;font-family:Roboto,"Helvetica Neue",Arial,sans-serif}
+body.demo{background:#000 url(demo_bg.jpg) center 30%/cover}
+#s{position:absolute;left:50%;top:50%;width:1088px;height:540px;transform-origin:center;touch-action:none}
+#ctl{position:absolute;inset:0;transition:opacity .25s}
+#ctl.hidden{opacity:0;pointer-events:none}
+.c{position:absolute;transform:translate(-50%,-50%);touch-action:none;transition:transform .06s,filter .06s}
+.c.on{transform:translate(-50%,-50%) scale(.93);filter:brightness(1.45) drop-shadow(0 0 8px rgba(255,255,255,.55))}
+.c.stick.on{transform:translate(-50%,-50%);filter:brightness(1.25)}
+.c .knob{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+.c.dpad.on{transform:translate(-50%,-50%);filter:none}
+.arm{position:absolute;border-radius:6px;transition:background .05s}.arm.on{background:rgba(255,255,255,.55);box-shadow:0 0 14px rgba(255,255,255,.7)}
+#dbg{position:absolute;left:8px;bottom:6px;font:600 10px monospace;color:#9be15d;text-shadow:0 1px 2px #000;display:none;white-space:pre}
+body.demo #dbg{display:block}
+</style>
+</head>
+<body>
+<div id="s"><div id="ctl"></div><div id="dbg"></div></div>
+<script src="icons.js"></script>
+<script>
+/* ================= bridge ================= */
+const A=window.Android||null, DEMO=!A || /[?&]demo/.test(location.search);
+if(DEMO) document.body.classList.add('demo');
+function call(fn,...a){ try{ if(A&&typeof A[fn]==='function') return A[fn](...a.map(String)); }catch(e){} return null; }
+function J(s,d){ try{ return s?JSON.parse(s):d; }catch(e){ return d; } }
+function LS(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+
+/* ================= fit (same 1088x540 design space as the launcher) ================= */
+let SCALE=1;
+function fit(){ const vv=window.visualViewport; const w=(vv&&vv.width)||innerWidth, h=(vv&&vv.height)||innerHeight;
+  // controls should reach the real screen edges, so stretch the design space to the screen
+  const sx=w/1088, sy=h/540; SCALE=Math.min(sx,sy);
+  const s=document.getElementById('s'); s.style.width=(w/SCALE)+'px'; s.style.height=(h/SCALE)+'px';
+  s.style.transform=`translate(-50%,-50%) scale(${SCALE})`; build(); }
+addEventListener('resize',fit); addEventListener('orientationchange',()=>setTimeout(fit,250));
+window.refit=fit;
+
+/* ================= layout (shared with the launcher editor) ================= */
+// x,y = centre as a fraction of the screen. w,h = size in design px at 100% size.
+const DEF_LAYOUT=[
+ {id:'LT',x:.100,y:.255,w:116,h:74,shape:'trig'},
+ {id:'LB',x:.215,y:.285,w:108,h:56,shape:'bump'},
+ {id:'RB',x:.785,y:.285,w:108,h:56,shape:'bump'},
+ {id:'RT',x:.900,y:.255,w:116,h:74,shape:'trig'},
+ {id:'LS',x:.150,y:.560,w:170,h:170,shape:'stick'},
+ {id:'DPAD',x:.300,y:.790,w:136,h:136,shape:'dpad'},
+ {id:'RS',x:.700,y:.780,w:130,h:130,shape:'stick'},
+ {id:'Y',x:.890,y:.500,w:76,h:76,shape:'face'},
+ {id:'X',x:.828,y:.650,w:76,h:76,shape:'face'},
+ {id:'B',x:.952,y:.650,w:76,h:76,shape:'face'},
+ {id:'A',x:.890,y:.800,w:76,h:76,shape:'face'},
+ {id:'L3',x:.055,y:.840,w:48,h:48,shape:'small'},
+ {id:'R3',x:.585,y:.860,w:48,h:48,shape:'small'},
+ {id:'BACK',x:.415,y:.085,w:48,h:48,shape:'small'},
+ {id:'GUIDE',x:.500,y:.085,w:56,h:56,shape:'small'},
+ {id:'START',x:.585,y:.085,w:48,h:48,shape:'small'},
+];
+let LAYOUT, SIZE=100, OPACITY=85, VIB=true, STYLE='controller';
+function loadSettings(){
+  LAYOUT=J(call('getLayout'),null)||J(LS('fn_layout'),null)||DEF_LAYOUT;
+  if(!LAYOUT.find(l=>l.id==='DPAD')) LAYOUT=JSON.parse(JSON.stringify(DEF_LAYOUT));
+  // fill any control missing from an older saved layout
+  DEF_LAYOUT.forEach(d=>{ if(!LAYOUT.find(l=>l.id===d.id)) LAYOUT.push(Object.assign({},d)); });
+  const st=J(LS('fn_settings'),{})||{};
+  SIZE=+(call('getSetting','tsize')||st.tsize||100); OPACITY=+(call('getSetting','topacity')||st.topacity||85); STYLE=st.iconStyle==='glyph'?'glyph':'controller';
+  const v=call('getSetting','vibrate'); VIB=v==null?true:v!=='false';
+}
+/* ================= build ================= */
+let EL={}, ZONES=[];
+function build(){
+  if(!LAYOUT) loadSettings();
+  const ctl=document.getElementById('ctl'), W=document.getElementById('s').offsetWidth, H=document.getElementById('s').offsetHeight, k=SIZE/100;
+  ctl.style.opacity=Math.max(.1,OPACITY/100); let h=''; ZONES=[];
+  for(const c of LAYOUT){
+    const x=c.x*W, y=c.y*H, w=c.w*k, hh=c.h*k;
+    const pos=`left:${x}px;top:${y}px;width:${w}px;height:${hh}px`;
+    if(c.shape==='stick'){
+      const kn=w*.44;
+      h+=`<div class="c stick" id="c_${c.id}" style="${pos}">${ICONS.svg(c.id,w,w)}<div class="knob" style="width:${kn}px;height:${kn}px">${ICONS.knob(c.id,kn,kn)}</div></div>`;
+      ZONES.push({id:c.id,type:'stick',x,y,r:w/2,hit:w/2+18});
+    } else if(c.shape==='dpad'){
+      const q=w*.24, off=w*.30;
+      let arms=''; [['DUP',0,-off],['DDOWN',0,off],['DLEFT',-off,0],['DRIGHT',off,0]].forEach(([id,dx,dy])=>{
+        arms+=`<div class="arm" id="c_${id}" style="left:${w/2+dx-q/2}px;top:${w/2+dy-q/2}px;width:${q}px;height:${q}px"></div>`;
+        ZONES.push({id,type:'btn',x:x+dx,y:y+dy,rx:w*.19,ry:w*.19}); });
+      h+=`<div class="c dpad" style="${pos}">${ICONS.svg('DPAD',w,w)}${arms}</div>`;
+    } else {
+      const type=(c.id==='LT'||c.id==='RT')?'trig':'btn';
+      h+=`<div class="c ic" id="c_${c.id}" style="${pos}">${ICONS.svg(c.id,w,hh,STYLE)}</div>`;
+      ZONES.push({id:c.id,type,x,y,rx:w/2+8,ry:hh/2+8,round:c.shape==='face'||c.shape==='small'});
+    }
+  }
+  ctl.innerHTML=h; EL={}; ZONES.forEach(z=>EL[z.id]=document.getElementById('c_'+z.id));
+}
+
+/* ================= input ================= */
+const GROUPS=[['A','B','X','Y'],['DUP','DDOWN','DLEFT','DRIGHT']];
+const ptr=new Map();               // pointerId -> {zone, ox, oy}
+const held={};                     // id -> count of fingers holding it
+let stickOut={LS:[0,0],RS:[0,0]}, dirty={LS:false,RS:false}, look=[0,0];
+function stageXY(e){ const r=document.getElementById('s').getBoundingClientRect(); return [(e.clientX-r.left)/SCALE,(e.clientY-r.top)/SCALE]; }
+function hitTest(x,y){
+  let best=null, bd=1e9;
+  for(const z of ZONES){
+    let d;
+    if(z.type==='stick'){ d=Math.hypot(x-z.x,y-z.y)/z.hit; }
+    else { const dx=(x-z.x)/z.rx, dy=(y-z.y)/z.ry; d=z.round?Math.hypot(dx,dy):Math.max(Math.abs(dx),Math.abs(dy)); }
+    if(d<=1&&d<bd){ bd=d; best=z; }
+  }
+  return best;
+}
+function press(id,on){
+  held[id]=(held[id]||0)+(on?1:-1); if(held[id]<0) held[id]=0;
+  const isOn=held[id]>0; const el=EL[id]; if(el) el.classList.toggle('on',isOn);
+  if(id==='LT'||id==='RT') call('onTrigger',id,isOn?1:0); else call('onButton',id,isOn);
+  if(on&&VIB){ if(call('vibrate',12)===null&&navigator.vibrate) navigator.vibrate(12); }
+  dbg();
+}
+function stickMove(z,x,y){
+  let dx=(x-z.x)/z.r, dy=(y-z.y)/z.r; const m=Math.hypot(dx,dy); if(m>1){ dx/=m; dy/=m; }
+  const dead=.12, mm=Math.hypot(dx,dy); let ox=0,oy=0;
+  if(mm>dead){ const s=(mm-dead)/(1-dead)/mm; ox=dx*s; oy=dy*s; }
+  const kn=EL[z.id].querySelector('.knob'); kn.style.transform=`translate(calc(-50% + ${dx*z.r*.55}px),calc(-50% + ${dy*z.r*.55}px))`;
+  stickOut[z.id]=[+ox.toFixed(3),+(-oy).toFixed(3)]; dirty[z.id]=true;  // y up = +1 (Xbox style)
+}
+function stickRelease(z){ const kn=EL[z.id].querySelector('.knob'); kn.style.transform='translate(-50%,-50%)'; EL[z.id].classList.remove('on'); stickOut[z.id]=[0,0]; dirty[z.id]=true; }
+const S=document.getElementById('s');
+S.addEventListener('pointerdown',e=>{
+  e.preventDefault(); const [x,y]=stageXY(e); const z=hitTest(x,y);
+  try{ S.setPointerCapture(e.pointerId); }catch(_){}
+  if(!z){ // empty space: right half = swipe to look (camera)
+    if(x>S.offsetWidth*.45) ptr.set(e.pointerId,{look:true,lx:e.clientX,ly:e.clientY});
+    return; }
+  ptr.set(e.pointerId,{zone:z});
+  if(z.type==='stick'){ EL[z.id].classList.add('on'); stickMove(z,x,y); }
+  else press(z.id,true);
+},{passive:false});
+S.addEventListener('pointermove',e=>{
+  const p=ptr.get(e.pointerId); if(!p) return; e.preventDefault();
+  if(p.look){ look[0]+=(e.clientX-p.lx); look[1]+=(e.clientY-p.ly); p.lx=e.clientX; p.ly=e.clientY; return; }
+  const [x,y]=stageXY(e);
+  if(p.zone.type==='stick') stickMove(p.zone,x,y);
+  else { const grp=GROUPS.find(g=>g.includes(p.zone.id)); if(grp){ // slide between neighbouring buttons
+    const z=hitTest(x,y); if(z&&z!==p.zone&&grp.includes(z.id)){ press(p.zone.id,false); p.zone=z; press(z.id,true); } } }
+},{passive:false});
+function up(e){ const p=ptr.get(e.pointerId); if(!p) return; ptr.delete(e.pointerId); if(p.look) return; if(p.zone.type==='stick') stickRelease(p.zone); else press(p.zone.id,false); }
+S.addEventListener('pointerup',up); S.addEventListener('pointercancel',up); S.addEventListener('lostpointercapture',up);
+S.addEventListener('contextmenu',e=>e.preventDefault());
+
+/* send stick + look once per frame (keeps bridge traffic low) */
+(function loop(){ requestAnimationFrame(loop);
+  for(const id of ['LS','RS']) if(dirty[id]){ dirty[id]=false; call('onStick',id==='LS'?'L':'R',stickOut[id][0],stickOut[id][1]); dbg(); }
+  if(look[0]||look[1]){ call('onLook',Math.round(look[0]),Math.round(look[1])); look=[0,0]; }
+})();
+
+/* release everything if the app goes to background */
+function releaseAll(){ for(const [id,p] of ptr){ if(p.zone){ if(p.zone.type==='stick') stickRelease(p.zone); else press(p.zone.id,false); } } ptr.clear(); }
+document.addEventListener('visibilitychange',()=>{ if(document.hidden) releaseAll(); });
+
+/* ================= called from Android ================= */
+window.setVisible=v=>{ const on=v===true||v==='true'; if(!on) releaseAll(); document.getElementById('ctl').classList.toggle('hidden',!on); };
+window.reloadLayout=()=>{ LAYOUT=null; loadSettings(); build(); };
+window.setOpacity=v=>{ OPACITY=+v; build(); };
+window.setSize=v=>{ SIZE=+v; build(); };
+window.releaseAll=releaseAll;
+
+function dbg(){ if(!DEMO) return; const on=Object.keys(held).filter(k=>held[k]>0).join(' ')||'—';
+  document.getElementById('dbg').textContent=`HELD: ${on}\nL: ${stickOut.LS.join(', ')}   R: ${stickOut.RS.join(', ')}`; }
+
+loadSettings(); fit(); dbg();
+addEventListener('gamepadconnected',()=>{ if(call('getSetting','gamepad')!=='Always Touch') window.setVisible(false); });
+addEventListener('gamepaddisconnected',()=>window.setVisible(true));
+call('onOverlayReady');
+</script>
+</body></html>

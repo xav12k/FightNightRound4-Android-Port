@@ -1,0 +1,275 @@
+# Optionally bound Vulkan transfer and clear passes to the written rectangles.
+--- a/include/rex/graphics/vulkan/command_processor.h
++++ b/include/rex/graphics/vulkan/command_processor.h
+@@ -198,7 +198,7 @@
+   // Overload for transfer operations with dynamic rendering.
+   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+       VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer,
+-      VkImageView transfer_dest_view, bool transfer_dest_is_depth);
++      VkImageView transfer_dest_view, bool transfer_dest_is_depth, VkRect2D render_area);
+   // Must be called before doing anything outside the render pass scope,
+   // including adding pipeline barriers that are not a part of the render pass
+   // scope. Submission must be open.
+@@ -839,6 +839,7 @@
+   // but in_render_pass_ is true.
+   VkRenderPass current_render_pass_;
+   const VulkanRenderTargetCache::Framebuffer* current_framebuffer_;
++  VkRect2D current_render_area_{};
+   bool in_render_pass_ = false;
+ 
+   // Currently bound graphics pipeline, either from the pipeline cache (with
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -3118,6 +3118,18 @@
+   return true;
+ }
+ 
++namespace {
++
++bool RenderAreaContains(VkRect2D outer, VkRect2D inner) {
++  return inner.offset.x >= outer.offset.x && inner.offset.y >= outer.offset.y &&
++         int64_t(inner.offset.x) + inner.extent.width <=
++             int64_t(outer.offset.x) + outer.extent.width &&
++         int64_t(inner.offset.y) + inner.extent.height <=
++             int64_t(outer.offset.y) + outer.extent.height;
++}
++
++}  // namespace
++
+ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+     VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer) {
+   SubmitBarriers(false);
+@@ -3125,15 +3137,12 @@
+   bool use_dynamic_rendering =
+       REXCVAR_GET(vulkan_dynamic_rendering) && vulkan_device->properties().dynamicRendering;
+ 
+-  if (use_dynamic_rendering) {
+-    if (in_render_pass_ && current_framebuffer_ == framebuffer &&
+-        current_render_pass_ == VK_NULL_HANDLE) {
+-      return;
+-    }
+-  } else {
+-    if (current_render_pass_ == render_pass && current_framebuffer_ == framebuffer) {
+-      return;
+-    }
++  const VkRenderPass requested_pass = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
++  const VkRect2D render_area{{0, 0}, framebuffer->host_extent};
++  if (in_render_pass_ && current_framebuffer_ == framebuffer &&
++      current_render_pass_ == requested_pass &&
++      RenderAreaContains(current_render_area_, render_area)) {
++    return;
+   }
+ 
+   if (in_render_pass_) {
+@@ -3145,8 +3154,9 @@
+     in_render_pass_ = false;
+   }
+ 
+-  current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
++  current_render_pass_ = requested_pass;
+   current_framebuffer_ = framebuffer;
++  current_render_area_ = render_area;
+   GpuTimingMark("draws to", framebuffer->host_extent.width, framebuffer->host_extent.height);
+ 
+   if (use_dynamic_rendering) {
+@@ -3163,9 +3173,7 @@
+     rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+     rendering_info.pNext = nullptr;
+     rendering_info.flags = 0;
+-    rendering_info.renderArea.offset.x = 0;
+-    rendering_info.renderArea.offset.y = 0;
+-    rendering_info.renderArea.extent = framebuffer->host_extent;
++    rendering_info.renderArea = render_area;
+     rendering_info.layerCount = 1;
+     rendering_info.viewMask = 0;
+     rendering_info.colorAttachmentCount = color_attachment_count;
+@@ -3179,11 +3187,9 @@
+     render_pass_begin_info.pNext = nullptr;
+     render_pass_begin_info.renderPass = render_pass;
+     render_pass_begin_info.framebuffer = framebuffer->framebuffer;
+-    render_pass_begin_info.renderArea.offset.x = 0;
+-    render_pass_begin_info.renderArea.offset.y = 0;
+     // TODO(Triang3l): Actual dirty width / height in the deferred command
+     // buffer.
+-    render_pass_begin_info.renderArea.extent = framebuffer->host_extent;
++    render_pass_begin_info.renderArea = render_area;
+     render_pass_begin_info.clearValueCount = 0;
+     render_pass_begin_info.pClearValues = nullptr;
+     deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
+@@ -3194,21 +3200,17 @@
+ 
+ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+     VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer,
+-    VkImageView transfer_dest_view, bool transfer_dest_is_depth) {
++    VkImageView transfer_dest_view, bool transfer_dest_is_depth, VkRect2D render_area) {
+   SubmitBarriers(false);
+   const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+   bool use_dynamic_rendering =
+       REXCVAR_GET(vulkan_dynamic_rendering) && vulkan_device->properties().dynamicRendering;
+ 
+-  if (use_dynamic_rendering) {
+-    if (in_render_pass_ && current_framebuffer_ == framebuffer &&
+-        current_render_pass_ == VK_NULL_HANDLE) {
+-      return;
+-    }
+-  } else {
+-    if (current_render_pass_ == render_pass && current_framebuffer_ == framebuffer) {
+-      return;
+-    }
++  const VkRenderPass requested_pass = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
++  if (in_render_pass_ && current_framebuffer_ == framebuffer &&
++      current_render_pass_ == requested_pass &&
++      RenderAreaContains(current_render_area_, render_area)) {
++    return;
+   }
+ 
+   if (in_render_pass_) {
+@@ -3220,8 +3222,9 @@
+     in_render_pass_ = false;
+   }
+ 
+-  current_render_pass_ = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
++  current_render_pass_ = requested_pass;
+   current_framebuffer_ = framebuffer;
++  current_render_area_ = render_area;
+   GpuTimingMark("transfer to", framebuffer->host_extent.width, framebuffer->host_extent.height);
+ 
+   if (use_dynamic_rendering) {
+@@ -3258,9 +3261,7 @@
+     rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+     rendering_info.pNext = nullptr;
+     rendering_info.flags = 0;
+-    rendering_info.renderArea.offset.x = 0;
+-    rendering_info.renderArea.offset.y = 0;
+-    rendering_info.renderArea.extent = framebuffer->host_extent;
++    rendering_info.renderArea = render_area;
+     rendering_info.layerCount = 1;
+     rendering_info.viewMask = 0;
+     rendering_info.colorAttachmentCount = transfer_dest_is_depth ? 0 : 1;
+@@ -3274,9 +3275,7 @@
+     render_pass_begin_info.pNext = nullptr;
+     render_pass_begin_info.renderPass = render_pass;
+     render_pass_begin_info.framebuffer = framebuffer->framebuffer;
+-    render_pass_begin_info.renderArea.offset.x = 0;
+-    render_pass_begin_info.renderArea.offset.y = 0;
+-    render_pass_begin_info.renderArea.extent = framebuffer->host_extent;
++    render_pass_begin_info.renderArea = render_area;
+     render_pass_begin_info.clearValueCount = 0;
+     render_pass_begin_info.pClearValues = nullptr;
+     deferred_command_buffer_.CmdVkBeginRenderPass(&render_pass_begin_info,
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -42,6 +42,9 @@
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ REXCVAR_DECLARE(bool, vulkan_gpu_timing);
++REXCVAR_DEFINE_BOOL(vulkan_bound_transfer_render_area, false, "GPU/Vulkan",
++                    "Restrict render target transfer and clear passes to their written area")
++    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
+ // DEFINE_string(
+ //     render_target_path_vulkan, "",
+@@ -4839,13 +4842,24 @@
+     if (!transfer_framebuffer) {
+       continue;
+     }
+-    if (REXCVAR_GET(vulkan_gpu_timing)) {
+-      const VkExtent2D extent = transfer_framebuffer->host_extent;
++    const bool profile_area = REXCVAR_GET(vulkan_gpu_timing);
++    const bool bound_area = REXCVAR_GET(vulkan_bound_transfer_render_area);
++    const VkExtent2D extent = transfer_framebuffer->host_extent;
++    VkRect2D transfer_render_area{{0, 0}, extent};
++    if (profile_area || bound_area) {
+       uint32_t left = extent.width, top = extent.height, right = 0, bottom = 0;
++      bool rectangles_fit = true;
+       auto include_rectangle = [&](uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
+-        if (!width || !height || x >= extent.width || y >= extent.height) {
++        if (!width || !height) {
++          return;
++        }
++        if (x >= extent.width || y >= extent.height) {
++          rectangles_fit = false;
+           return;
+         }
++        if (width > extent.width - x || height > extent.height - y) {
++          rectangles_fit = false;
++        }
+         left = std::min(left, x);
+         top = std::min(top, y);
+         right = std::max(right, x + std::min(width, extent.width - x));
+@@ -4871,21 +4885,27 @@
+         }
+       }
+ 
+-      // Count one bounding box per destination operation. A Vulkan render
+-      // pass may be reused across operations, so these aren't pass counts.
+-      transfer_area_full_pixels_ += uint64_t(extent.width) * extent.height;
+-      if (right > left && bottom > top) {
+-        transfer_area_bounds_pixels_ += uint64_t(right - left) * (bottom - top);
+-      }
+-      if (++transfer_area_operations_ == 2048) {
+-        double coverage = 100.0 * double(transfer_area_bounds_pixels_) /
+-                          double(transfer_area_full_pixels_);
+-        REXGPU_INFO("[FNC-TRANSFER-AREA] {} destinations: bounds {} pixels of {} ({:.1f}%)",
+-                    transfer_area_operations_, transfer_area_bounds_pixels_,
+-                    transfer_area_full_pixels_, coverage);
+-        transfer_area_operations_ = 0;
+-        transfer_area_full_pixels_ = 0;
+-        transfer_area_bounds_pixels_ = 0;
++      const bool have_bounds = right > left && bottom > top;
++      if (bound_area && rectangles_fit && have_bounds) {
++        transfer_render_area = {{int32_t(left), int32_t(top)}, {right - left, bottom - top}};
++      }
++      if (profile_area) {
++        // Count one bounding box per destination operation. A Vulkan render
++        // pass may be reused across operations, so these aren't pass counts.
++        transfer_area_full_pixels_ += uint64_t(extent.width) * extent.height;
++        if (have_bounds) {
++          transfer_area_bounds_pixels_ += uint64_t(right - left) * (bottom - top);
++        }
++        if (++transfer_area_operations_ == 2048) {
++          double coverage = 100.0 * double(transfer_area_bounds_pixels_) /
++                            double(transfer_area_full_pixels_);
++          REXGPU_INFO("[FNC-TRANSFER-AREA] {} destinations: bounds {} pixels of {} ({:.1f}%)",
++                      transfer_area_operations_, transfer_area_bounds_pixels_,
++                      transfer_area_full_pixels_, coverage);
++          transfer_area_operations_ = 0;
++          transfer_area_full_pixels_ = 0;
++          transfer_area_bounds_pixels_ = 0;
++        }
+       }
+     }
+     // Don't enter the render pass immediately - may still insert source
+@@ -5022,7 +5042,8 @@
+       // Perform the transfers for the render target.
+ 
+       command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+-          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
++          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth,
++          transfer_render_area);
+ 
+       if (stencil_clear_rectangle_count) {
+         VkClearAttachment* stencil_clear_attachment;
+@@ -5073,11 +5094,7 @@
+       command_processor_.SetViewport(transfer_viewport);
+       float pixels_to_ndc_x = (2.0f / transfer_viewport.width) * float(draw_resolution_scale_x());
+       float pixels_to_ndc_y = (2.0f / transfer_viewport.height) * float(draw_resolution_scale_y());
+-      VkRect2D transfer_scissor;
+-      transfer_scissor.offset.x = 0;
+-      transfer_scissor.offset.y = 0;
+-      transfer_scissor.extent = transfer_framebuffer->host_extent;
+-      command_processor_.SetScissor(transfer_scissor);
++      command_processor_.SetScissor(transfer_render_area);
+ 
+       for (auto it = current_transfer_invocations_.cbegin();
+            it != current_transfer_invocations_.cend(); ++it) {
+@@ -5336,7 +5353,8 @@
+     // Perform the clear.
+     if (resolve_clear_needed) {
+       command_processor_.SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+-          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth);
++          transfer_render_pass, transfer_framebuffer, transfer_dest_view, dest_rt_key.is_depth,
++          transfer_render_area);
+       VkClearAttachment resolve_clear_attachment;
+       resolve_clear_attachment.colorAttachment = 0;
+       std::memset(&resolve_clear_attachment.clearValue, 0,

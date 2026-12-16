@@ -1,4 +1,4 @@
-# FNC Reborn settings (Android). Created once in the FNCReborn folder and never
+# Game settings (Android). Created once in the app folder and never
 # overwritten, so your changes are kept.
 
 gpu_plugin = "xenos"
@@ -38,6 +38,10 @@ fnc_perf_log = 10
 # Profiler: every 10 seconds, [FNC-PROF] lines name the game functions the
 # busiest threads spend their time in. For bug reports; costs a little speed.
 fnc_profile = false
+
+# Sleep between the steps of the game's GPU wait loops instead of spinning a
+# core at full speed (cooler, steadier clocks). false = old behavior.
+fnc_gpu_wait_sleep = true
 
 # Controller buttons, set from Controls in the launcher: game=physical pairs,
 # for example "a=b,b=a,x=y,y=x" for the Nintendo button layout.

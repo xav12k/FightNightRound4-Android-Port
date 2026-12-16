@@ -1,0 +1,44 @@
+# Android performance defaults: skip host occlusion queries and shader storage writes.
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -44,8 +44,19 @@
+                     "Disable for minor CPU overhead reduction, but may break memory coherency.")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++// On Android, let the guest's predicated draws always run instead of asking the
++// GPU for sample counts through queries. The console's occlusion results are
++// only worth a round trip when the GPU answer arrives in time, and on a phone
++// the wait costs more than a few extra draws; post-processing and the crowd
++// still look the same. Set occlusion_query_enable = true in the settings to
++// restore the host queries.
++#if REX_PLATFORM_ANDROID
++REXCVAR_DEFINE_BOOL(occlusion_query_enable, false, "GPU", "Enable host occlusion query handling")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++#else
+ REXCVAR_DEFINE_BOOL(occlusion_query_enable, true, "GPU", "Enable host occlusion query handling")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
++#endif
+ 
+ REXCVAR_DEFINE_STRING(readback_resolve, "none", "GPU",
+                       "Controls CPU readback of render-to-texture resolve results.\n"
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -35,9 +35,18 @@
+     .allowed({"none", "fxaa", "fxaa_extreme"})
+     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+ 
++// The Android port rewrites its pipeline and shader storage files at every
++// submission end, and its own logs show the files loading zero pipelines on the
++// next launch, so the writes buy nothing there yet. Desktop keeps them.
++#if REX_PLATFORM_ANDROID
++REXCVAR_DEFINE_BOOL(store_shaders, false, "GPU",
++                    "Store shaders persistently and load them when loading games to avoid "
++                    "runtime spikes and freezes when playing the game not for the first time.");
++#else
+ REXCVAR_DEFINE_BOOL(store_shaders, true, "GPU",
+                     "Store shaders persistently and load them when loading games to avoid "
+                     "runtime spikes and freezes when playing the game not for the first time.");
++#endif
+ 
+ namespace {
+ 

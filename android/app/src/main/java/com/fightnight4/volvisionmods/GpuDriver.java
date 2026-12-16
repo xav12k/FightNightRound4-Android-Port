@@ -1,4 +1,4 @@
-package io.github.fncreborn.android;
+package com.fightnight4.volvisionmods;
 
 import android.content.Context;
 
@@ -32,6 +32,9 @@ final class GpuDriver {
 
     /** The installed driver's library, or null when the system driver is in use. */
     static File library(Context context) {
+        if (useSystem(context)) {
+            return null;
+        }
         JSONObject meta = readMeta(folder(context));
         if (meta == null) {
             return null;
@@ -42,7 +45,7 @@ final class GpuDriver {
 
     /** A name to show for the installed driver, or null when there is none. */
     static String displayName(Context context) {
-        if (library(context) == null) {
+        if (!installed(context)) {
             return null;
         }
         JSONObject meta = readMeta(folder(context));
@@ -119,6 +122,22 @@ final class GpuDriver {
     static void setTurnipMode(Context context, String mode) {
         context.getSharedPreferences("gpu", Context.MODE_PRIVATE).edit()
                 .putString("turnip_debug", mode).apply();
+    }
+
+    /** True when the installed driver (if any) is switched off in favor of the system driver. */
+    static boolean useSystem(Context context) {
+        return context.getSharedPreferences("gpu", Context.MODE_PRIVATE).getBoolean("use_system", false);
+    }
+
+    static void setUseSystem(Context context, boolean system) {
+        context.getSharedPreferences("gpu", Context.MODE_PRIVATE).edit()
+                .putBoolean("use_system", system).apply();
+    }
+
+    /** True when a driver package is installed, whether or not it is in use. */
+    static boolean installed(Context context) {
+        JSONObject meta = readMeta(folder(context));
+        return meta != null && new File(folder(context), meta.optString("libraryName")).isFile();
     }
 
     /** Goes back to the system driver. */

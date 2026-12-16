@@ -1,0 +1,79 @@
+# Report transfer and clear bounding areas with the Vulkan profiler.
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -862,6 +862,9 @@
+ 
+   // Temporary storage for PerformTransfersAndResolveClears.
+   std::vector<TransferInvocation> current_transfer_invocations_;
++  uint32_t transfer_area_operations_ = 0;
++  uint64_t transfer_area_full_pixels_ = 0;
++  uint64_t transfer_area_bounds_pixels_ = 0;
+ 
+   // Temporary storage for DumpRenderTargets.
+   std::vector<ResolveCopyDumpRectangle> dump_rectangles_;
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -41,6 +41,7 @@
+ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
++REXCVAR_DECLARE(bool, vulkan_gpu_timing);
+ 
+ // DEFINE_string(
+ //     render_target_path_vulkan, "",
+@@ -4838,6 +4839,55 @@
+     if (!transfer_framebuffer) {
+       continue;
+     }
++    if (REXCVAR_GET(vulkan_gpu_timing)) {
++      const VkExtent2D extent = transfer_framebuffer->host_extent;
++      uint32_t left = extent.width, top = extent.height, right = 0, bottom = 0;
++      auto include_rectangle = [&](uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
++        if (!width || !height || x >= extent.width || y >= extent.height) {
++          return;
++        }
++        left = std::min(left, x);
++        top = std::min(top, y);
++        right = std::max(right, x + std::min(width, extent.width - x));
++        bottom = std::max(bottom, y + std::min(height, extent.height - y));
++      };
++      if (resolve_clear_needed) {
++        include_rectangle(uint32_t(resolve_clear_rect.rect.offset.x),
++                          uint32_t(resolve_clear_rect.rect.offset.y),
++                          resolve_clear_rect.rect.extent.width,
++                          resolve_clear_rect.rect.extent.height);
++      }
++      for (const Transfer& transfer : current_transfers) {
++        Transfer::Rectangle rectangles[Transfer::kMaxRectanglesWithCutout];
++        uint32_t count = transfer.GetRectangles(
++            dest_rt_key.base_tiles, dest_rt_key.GetPitchTiles(), dest_rt_key.msaa_samples,
++            dest_rt_key.Is64bpp(), rectangles, resolve_clear_rectangle);
++        for (uint32_t rectangle_index = 0; rectangle_index < count; ++rectangle_index) {
++          const Transfer::Rectangle& rectangle = rectangles[rectangle_index];
++          include_rectangle(rectangle.x_pixels * draw_resolution_scale_x(),
++                            rectangle.y_pixels * draw_resolution_scale_y(),
++                            rectangle.width_pixels * draw_resolution_scale_x(),
++                            rectangle.height_pixels * draw_resolution_scale_y());
++        }
++      }
++
++      // Count one bounding box per destination operation. A Vulkan render
++      // pass may be reused across operations, so these aren't pass counts.
++      transfer_area_full_pixels_ += uint64_t(extent.width) * extent.height;
++      if (right > left && bottom > top) {
++        transfer_area_bounds_pixels_ += uint64_t(right - left) * (bottom - top);
++      }
++      if (++transfer_area_operations_ == 2048) {
++        double coverage = 100.0 * double(transfer_area_bounds_pixels_) /
++                          double(transfer_area_full_pixels_);
++        REXGPU_INFO("[FNC-TRANSFER-AREA] {} destinations: bounds {} pixels of {} ({:.1f}%)",
++                    transfer_area_operations_, transfer_area_bounds_pixels_,
++                    transfer_area_full_pixels_, coverage);
++        transfer_area_operations_ = 0;
++        transfer_area_full_pixels_ = 0;
++        transfer_area_bounds_pixels_ = 0;
++      }
++    }
+     // Don't enter the render pass immediately - may still insert source
+     // barriers later.
+     VkImageView transfer_dest_view = dest_rt_key.is_depth ? dest_vulkan_rt.view_depth_stencil()

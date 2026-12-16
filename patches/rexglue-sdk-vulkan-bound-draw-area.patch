@@ -1,0 +1,64 @@
+# Bound draw passes to the guest scissor rectangle on Android.
+# On tiled GPUs this skips loading and storing the rest of the EDRAM-sized
+# host render target, which a draw usually does not touch. Measured on an
+# Adreno 722 at 55 -> 48 ms per ring frame and 16.6-17.6 -> 18.0-19.2 fps.
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -89,6 +89,21 @@
+ REXCVAR_DEFINE_INT32(fnc_submit_every_draws, 0, "GPU/Vulkan",
+                      "Experimental: also submit to the GPU every this many draws (0 = off), so "
+                      "it starts sooner; may cause graphics glitches");
++// On a tiled GPU, a render pass loads and stores the whole attachment. Xenia's
++// host render targets cover the entire EDRAM (up to 1280x2048), while a draw
++// usually touches only the guest's scissor rectangle, so restricting the pass
++// to that rectangle saves most of the tile traffic.
++#if defined(__ANDROID__)
++// Measured on an Adreno 722: 55 ms of GPU time per ring frame to 48 ms, and
++// 16.6-17.6 to 18.0-19.2 fps, with passes and transfers unchanged.
++REXCVAR_DEFINE_BOOL(vulkan_bound_draw_render_area, true, "GPU/Vulkan",
++                    "Restrict draw passes to the guest scissor rectangle")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++#else
++REXCVAR_DEFINE_BOOL(vulkan_bound_draw_render_area, false, "GPU/Vulkan",
++                    "Restrict draw passes to the guest scissor rectangle")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++#endif
+ namespace {
+ // Draws since the last early submission (GPU command processor thread only).
+ uint32_t fnc_draws_since_submission = 0;
+@@ -3138,7 +3153,23 @@
+       REXCVAR_GET(vulkan_dynamic_rendering) && vulkan_device->properties().dynamicRendering;
+ 
+   const VkRenderPass requested_pass = use_dynamic_rendering ? VK_NULL_HANDLE : render_pass;
+-  const VkRect2D render_area{{0, 0}, framebuffer->host_extent};
++  const VkRect2D full_render_area{{0, 0}, framebuffer->host_extent};
++  VkRect2D render_area = full_render_area;
++  if (REXCVAR_GET(vulkan_bound_draw_render_area)) {
++    // dynamic_scissor_ is the guest scissor in framebuffer pixels (already
++    // resolution scaled). Vulkan never rasterizes outside the scissor, so the
++    // pass only has to load and store the tiles it covers.
++    const VkRect2D& scissor = dynamic_scissor_;
++    int32_t left = std::max<int32_t>(0, scissor.offset.x);
++    int32_t top = std::max<int32_t>(0, scissor.offset.y);
++    int32_t right = std::min<int32_t>(
++        int32_t(framebuffer->host_extent.width), scissor.offset.x + int32_t(scissor.extent.width));
++    int32_t bottom = std::min<int32_t>(
++        int32_t(framebuffer->host_extent.height), scissor.offset.y + int32_t(scissor.extent.height));
++    if (right > left && bottom > top) {
++      render_area = {{left, top}, {uint32_t(right - left), uint32_t(bottom - top)}};
++    }
++  }
+   if (in_render_pass_ && current_framebuffer_ == framebuffer &&
+       current_render_pass_ == requested_pass &&
+       RenderAreaContains(current_render_area_, render_area)) {
+@@ -3152,6 +3183,10 @@
+       deferred_command_buffer_.CmdVkEndRenderPass();
+     }
+     in_render_pass_ = false;
++    // A draw that does not fit the current pass because of a different scissor
++    // already costs a pass restart; use the whole attachment for the new pass
++    // so a sequence of varying scissors does not restart it every draw.
++    render_area = full_render_area;
+   }
+ 
+   current_render_pass_ = requested_pass;

@@ -43,6 +43,39 @@ if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-touch-pad.patch" 2
     step "Applying patches/rexglue-sdk-touch-pad.patch"
     git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-touch-pad.patch"
 fi
+# Performance patches from FNC Reborn Android 2.0.0 (zorcerer, Apache-2.0)
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-optional-vertex-stores.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-optional-vertex-stores.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-optional-vertex-stores.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-android-idle-waits.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-android-idle-waits.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-android-idle-waits.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-early-submission.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-early-submission.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-early-submission.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-vulkan-message-limit.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-vulkan-message-limit.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-vulkan-message-limit.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-vulkan-transfer-area.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-vulkan-transfer-area.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-vulkan-transfer-area.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-vulkan-bounded-transfers.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-vulkan-bounded-transfers.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-vulkan-bounded-transfers.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-vulkan-bound-draw-area.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-vulkan-bound-draw-area.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-vulkan-bound-draw-area.patch"
+fi
+if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-android-perf-defaults.patch" 2>/dev/null; then
+    step "Applying patches/rexglue-sdk-android-perf-defaults.patch"
+    git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-android-perf-defaults.patch"
+fi
 
 if [ ! -f "$ADRENOTOOLS/CMakeLists.txt" ]; then
     step "Fetching libadrenotools"

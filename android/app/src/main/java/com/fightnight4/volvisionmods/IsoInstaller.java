@@ -1,4 +1,4 @@
-package io.github.fncreborn.android;
+package com.fightnight4.volvisionmods;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -32,6 +32,11 @@ final class IsoInstaller {
     // (USA, Europe), title 45410894.
     private static final long EXPECTED_XEX_SIZE = 16723968L;
     private static final long EXPECTED_XEX_FNV1A = 0x0FBF9F446D1BB5BFL;
+
+    /** Whether size and FNV-1a hash are those of the default.xex this port was built for. */
+    static boolean isExpectedXex(long size, long hash) {
+        return size == EXPECTED_XEX_SIZE && hash == EXPECTED_XEX_FNV1A;
+    }
 
     final AtomicLong bytesDone = new AtomicLong();
     final AtomicLong bytesTotal = new AtomicLong();

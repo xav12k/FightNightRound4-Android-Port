@@ -1,4 +1,4 @@
-package io.github.fncreborn.android;
+package com.fightnight4.volvisionmods;
 
 import android.content.Context;
 import android.graphics.Color;
@@ -14,6 +14,9 @@ import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
@@ -36,15 +39,26 @@ public class GameActivity extends SDLActivity {
     private static native void nativeTouchPadSet(int buttons, float leftX, float leftY,
             float rightX, float rightY, float leftTrigger, float rightTrigger);
 
+    /** Sends the virtual pad state to the game; does nothing before the game library is loaded. */
+    static void padSet(int buttons, float leftX, float leftY, float rightX, float rightY,
+            float leftTrigger, float rightTrigger) {
+        try {
+            nativeTouchPadSet(buttons, leftX, leftY, rightX, rightY, leftTrigger, rightTrigger);
+        } catch (UnsatisfiedLinkError e) {
+            // The game library is not loaded yet.
+        }
+    }
+
     /** Touch controls setting: shown when no controller is connected, always, or never. */
     static final String TOUCH_AUTO = "auto", TOUCH_ON = "on", TOUCH_OFF = "off";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private PerformanceHints performanceHints;
+    private FramePerformance framePerformance;
     private TextView fpsView;
     private long fpsLastCount = -1;
     private long fpsLastTime;
-    private TouchControls touchControls;
+    private WebView touchOverlay;
+    private OverlayBridge overlayBridge;
 
     static boolean showFps(Context context) {
         return context.getSharedPreferences("ui", Context.MODE_PRIVATE).getBoolean("show_fps", false);
@@ -73,17 +87,6 @@ public class GameActivity extends SDLActivity {
     static void setTouchControls(Context context, String mode) {
         context.getSharedPreferences("ui", Context.MODE_PRIVATE).edit()
                 .putString("touch_controls", mode).apply();
-    }
-
-    /** Whether a press on the touch controls gives a short vibration. */
-    static boolean touchVibration(Context context) {
-        return context.getSharedPreferences("ui", Context.MODE_PRIVATE)
-                .getBoolean("touch_vibration", true);
-    }
-
-    static void setTouchVibration(Context context, boolean on) {
-        context.getSharedPreferences("ui", Context.MODE_PRIVATE).edit()
-                .putBoolean("touch_vibration", on).apply();
     }
 
     /** Whether a physical controller (built in or connected) is present. */
@@ -139,10 +142,11 @@ public class GameActivity extends SDLActivity {
             Log.e("FNCReborn", "Could not pass settings to the game", e);
         }
         super.onCreate(savedInstanceState);
-        if (PerformanceHints.enabled(this)) {
-            performanceHints = PerformanceHints.create(this,
-                    GameSettings.get(this, GameSettings.FRAME_RATE, 30), GameActivity::swapCount);
+        if (LauncherSettings.bool(this, "keepAwake", true)) {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
+        framePerformance = FramePerformance.create(this,
+                GameSettings.get(this, GameSettings.FRAME_RATE, 30), GameActivity::swapCount);
         String touch = touchControls(this);
         if (touch.equals(TOUCH_ON) || (touch.equals(TOUCH_AUTO) && !controllerConnected())) {
             addTouchControls();
@@ -153,24 +157,29 @@ public class GameActivity extends SDLActivity {
     }
 
     private void addTouchControls() {
-        touchControls = new TouchControls(this, touchVibration(this), (buttons, leftX, leftY, rightX, rightY,
-                leftTrigger, rightTrigger) -> {
-            try {
-                nativeTouchPadSet(buttons, leftX, leftY, rightX, rightY, leftTrigger,
-                        rightTrigger);
-            } catch (UnsatisfiedLinkError e) {
-                // The game library is not loaded yet.
-            }
-        });
-        addContentView(touchControls, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        overlayBridge = new OverlayBridge(this);
+        touchOverlay = new WebView(this);
+        touchOverlay.setBackgroundColor(Color.TRANSPARENT);
+        WebSettings web = touchOverlay.getSettings();
+        web.setJavaScriptEnabled(true);
+        web.setDomStorageEnabled(true);
+        web.setAllowFileAccess(true);
+        web.setUseWideViewPort(false);
+        web.setLoadWithOverviewMode(false);
+        web.setTextZoom(100);
+        web.setSupportZoom(false);
+        web.setMediaPlaybackRequiresUserGesture(false);
+        touchOverlay.addJavascriptInterface(overlayBridge, "Android");
+        touchOverlay.loadUrl("file:///android_asset/overlay/index.html");
+        addContentView(touchOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         handler.post(this::attachTouchPad);
     }
 
     // The virtual pad can only be connected once the game has started SDL's
     // gamepad support, a moment after the activity is up.
     private void attachTouchPad() {
-        if (touchControls == null) {
+        if (touchOverlay == null) {
             return;
         }
         boolean attached;
@@ -187,19 +196,15 @@ public class GameActivity extends SDLActivity {
     // In Auto mode the overlay steps aside once a controller is used. The pad
     // stays connected and idle, so the game does not see a disconnect.
     private void hideTouchControlsForController(InputDevice device) {
-        if (touchControls == null || touchControls.getVisibility() != View.VISIBLE
+        if (touchOverlay == null || touchOverlay.getVisibility() != View.VISIBLE
                 || device == null || device.isVirtual()
                 || (device.getSources() & InputDevice.SOURCE_GAMEPAD)
                         != InputDevice.SOURCE_GAMEPAD
                 || !touchControls(this).equals(TOUCH_AUTO)) {
             return;
         }
-        touchControls.setVisibility(View.GONE);
-        try {
-            nativeTouchPadSet(0, 0, 0, 0, 0, 0, 0);
-        } catch (UnsatisfiedLinkError e) {
-            // Nothing to release.
-        }
+        overlayBridge.releaseAll();
+        touchOverlay.setVisibility(View.GONE);
     }
 
     @Override
@@ -242,12 +247,27 @@ public class GameActivity extends SDLActivity {
         }
         long now = SystemClock.elapsedRealtime();
         if (count >= 0 && fpsLastCount >= 0 && now > fpsLastTime) {
-            fpsView.setText(String.valueOf(Math.round((count - fpsLastCount) * 1000.0
-                    / (now - fpsLastTime))));
+            String heat = Thermal.summary(this);
+            fpsView.setText(Math.round((count - fpsLastCount) * 1000.0
+                    / (now - fpsLastTime)) + (heat.isEmpty() ? "" : "\n" + heat));
+            warnWhenHot();
         }
         fpsLastCount = count;
         fpsLastTime = now;
         handler.postDelayed(this::updateFps, FPS_INTERVAL_MS);
+    }
+
+    private long lastHeatWarning;
+
+    // A short message when Android says the phone is hot, at most every 2 minutes.
+    private void warnWhenHot() {
+        long now = SystemClock.elapsedRealtime();
+        if (Thermal.status(this) >= 2 && now - lastHeatWarning > 120_000) {
+            lastHeatWarning = now;
+            android.widget.Toast.makeText(this,
+                    "The phone is hot. Let it cool down if the frame rate drops.",
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     /** nativeSwapCount, or -1 while the game library is not loaded. */
@@ -262,27 +282,37 @@ public class GameActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (performanceHints != null) {
-            performanceHints.start();
+        if (framePerformance != null) {
+            framePerformance.start();
         }
     }
 
     @Override
     protected void onPause() {
-        if (performanceHints != null) {
-            performanceHints.stop();
+        if (overlayBridge != null) {
+            overlayBridge.releaseAll();
+        }
+        if (touchOverlay != null) {
+            touchOverlay.evaluateJavascript("if(window.releaseAll)releaseAll()", null);
+        }
+        if (framePerformance != null) {
+            framePerformance.stop();
         }
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
-        if (performanceHints != null) {
-            performanceHints.close();
-            performanceHints = null;
+        if (framePerformance != null) {
+            framePerformance.stop();
+            framePerformance = null;
         }
         fpsView = null;
-        touchControls = null;
+        if (touchOverlay != null) {
+            touchOverlay.destroy();
+            touchOverlay = null;
+        }
+        overlayBridge = null;
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

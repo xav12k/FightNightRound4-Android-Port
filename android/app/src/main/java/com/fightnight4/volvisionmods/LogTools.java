@@ -1,4 +1,4 @@
-package io.github.fncreborn.android;
+package com.fightnight4.volvisionmods;
 
 import android.app.Activity;
 import android.content.ClipData;
