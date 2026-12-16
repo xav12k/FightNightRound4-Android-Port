@@ -1,4 +1,4 @@
-package com.fightnight4.volvisionmods;
+package com.fnr4.volvisionmods;
 
 import android.content.Context;
 import android.content.Intent;

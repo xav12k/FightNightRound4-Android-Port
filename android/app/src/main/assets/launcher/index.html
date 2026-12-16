@@ -180,7 +180,7 @@ function ready(){ const s=setup(); return s.game&&s.code&&s.graphics; }
 let SAVE=J(call('getSaveInfo'),null) || (DEMO?{hasSave:true,slot:'Career save 3',ago:'2h ago'}:{hasSave:false});
 let DRIVERS=J(call('getDrivers'),null) || [{id:'system',name:'System driver',info:'Built-in'},{id:'turnip-25.1',name:'Turnip 25.1',info:'Adreno 6xx / 7xx'}];
 let NEWS=J(call('getNews'),null) || ['+ Cover Flow launcher','+ Drag-to-move touch controls','+ GPU info and Turnip drivers'];
-const VERSION=call('getVersion')||'1.0', PKG='com.fightnight4.volvisionmods';
+const VERSION=call('getVersion')||'1.0', PKG='com.fnr4.volvisionmods';
 const LANGS=['English','हिंदी','Español','Deutsch','Português'];
 const FEAT=J(call('getFeatures'),{hide:[]})||{hide:[]};
 function gpuInfo(){

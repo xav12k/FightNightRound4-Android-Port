@@ -121,12 +121,12 @@ void RecordSdlThread() {
 }  // namespace fnc_android
 
 extern "C" JNIEXPORT jint JNICALL
-Java_com_fightnight4_volvisionmods_FramePerformance_nativeSdlThreadId(JNIEnv*, jclass) {
+Java_com_fnr4_volvisionmods_FramePerformance_nativeSdlThreadId(JNIEnv*, jclass) {
   return sdl_thread_id.load(std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_fightnight4_volvisionmods_FramePerformance_nativeFastCpuMask(JNIEnv*, jclass) {
+Java_com_fnr4_volvisionmods_FramePerformance_nativeFastCpuMask(JNIEnv*, jclass) {
   uint64_t fast = FastCpuMask("cpu_capacity");
   if (fast == 0) {
     // Some kernels don't publish distinct capacities. Use hardware maximums,
@@ -137,7 +137,7 @@ Java_com_fightnight4_volvisionmods_FramePerformance_nativeFastCpuMask(JNIEnv*, j
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_fightnight4_volvisionmods_FramePerformance_nativeGetAffinity(JNIEnv*, jclass, jint tid) {
+Java_com_fnr4_volvisionmods_FramePerformance_nativeGetAffinity(JNIEnv*, jclass, jint tid) {
   cpu_set_t cpus;
   CPU_ZERO(&cpus);
   if (tid <= 0 || sched_getaffinity(tid, sizeof(cpus), &cpus) != 0) {
@@ -153,7 +153,7 @@ Java_com_fightnight4_volvisionmods_FramePerformance_nativeGetAffinity(JNIEnv*, j
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_fightnight4_volvisionmods_FramePerformance_nativeSetAffinity(JNIEnv*, jclass, jint tid,
+Java_com_fnr4_volvisionmods_FramePerformance_nativeSetAffinity(JNIEnv*, jclass, jint tid,
                                                                     jlong mask) {
   cpu_set_t cpus;
   CPU_ZERO(&cpus);
@@ -166,7 +166,7 @@ Java_com_fightnight4_volvisionmods_FramePerformance_nativeSetAffinity(JNIEnv*, j
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_fightnight4_volvisionmods_GameActivity_nativeSwapCount(JNIEnv*, jclass) {
+Java_com_fnr4_volvisionmods_GameActivity_nativeSwapCount(JNIEnv*, jclass) {
   // Frames the game has presented so far, or -1 before the GPU backend is up.
   uint64_t count = 0;
   return fnc_fps::SwapCount(count) ? jlong(count) : jlong(-1);
@@ -175,7 +175,7 @@ Java_com_fightnight4_volvisionmods_GameActivity_nativeSwapCount(JNIEnv*, jclass)
 // Connects the touch pad. False until the game's input driver has started
 // SDL's gamepad support; the app calls again until it succeeds.
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_fightnight4_volvisionmods_GameActivity_nativeTouchPadAttach(JNIEnv*, jclass) {
+Java_com_fnr4_volvisionmods_GameActivity_nativeTouchPadAttach(JNIEnv*, jclass) {
   std::lock_guard<std::mutex> lock(touch_mutex);
   if (touch_pad) {
     return JNI_TRUE;
@@ -207,7 +207,7 @@ Java_com_fightnight4_volvisionmods_GameActivity_nativeTouchPadAttach(JNIEnv*, jc
 
 // The whole touch pad state: buttons as a bit mask in SDL_GamepadButton order,
 // sticks from -1 to 1 (down and right positive) and triggers 0 or 1.
-extern "C" JNIEXPORT void JNICALL Java_com_fightnight4_volvisionmods_GameActivity_nativeTouchPadSet(
+extern "C" JNIEXPORT void JNICALL Java_com_fnr4_volvisionmods_GameActivity_nativeTouchPadSet(
     JNIEnv*, jclass, jint buttons, jfloat left_x, jfloat left_y, jfloat right_x, jfloat right_y,
     jfloat left_trigger, jfloat right_trigger) {
   std::lock_guard<std::mutex> lock(touch_mutex);

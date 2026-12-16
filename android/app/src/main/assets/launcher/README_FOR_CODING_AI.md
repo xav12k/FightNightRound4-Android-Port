@@ -1,7 +1,7 @@
 # Fight Night Round 4: WebView launcher v1 (made by Shadow Xavier)
 
 Files: index.html, images/wide.jpg, images/crew.jpg → app/src/main/assets/launcher/
-Load file:///android_asset/launcher/index.html. Package: com.fightnight4.volvisionmods
+Load file:///android_asset/launcher/index.html. Package: com.fnr4.volvisionmods
 
 ## Screen size (no cropping)
 Design 1088x540 (2:1). It scales itself to fit and never crops.
@@ -55,7 +55,7 @@ In the control editor: X/Y pick a button, D-pad moves it, A or B saves.
   - `clearLogs()`, `getLogs()` -> String, `openSection(id)` (id = game, play, gfx, gpu, cheats, saves, ctl, set, logs, about, editor), `onLauncherReady()`, `getDeviceInfo()` -> `{battery,temp,pad}`.
 - New settings sent with `setSetting(key,value)`: `vibration`, `keepAwake`, `autoBackup`, and cheat toggles `cStamina`, `cGloves`, `cHeal`, `cCuts`, `cSlow`, `cPower` (true/false). Read them in the game side and apply.
 - Same screen rules: stage is 1088x540, scaled to fit with letterbox, never cropped. Keep the WebView settings from the Saints Row README.
-- Package name: com.fightnight4.volvisionmods
+- Package name: com.fnr4.volvisionmods
 - Images are in `images/` (keep this folder next to index.html in assets).
 
 ---
@@ -79,4 +79,4 @@ New `setSetting(key,value)` keys (all values arrive as strings):
 
 New bridge call: `Android.openRemap()` — open the "Remap buttons" screen (the launcher shows a toast if it is missing).
 Other calls are unchanged (pickIso, pickFolder, autoDetect, prepareCode, installDriver, copyLogs, shareLogs, clearLogs, exportSave, importSave, openSite, checkUpdate, getLogs, getFeatures, openSection, onLauncherReady).
-No "this app" text anywhere. Package name for this game: com.fightnight4.volvisionmods. Credit: MADE BY SHADOW XAVIER.
+No "this app" text anywhere. Package name for this game: com.fnr4.volvisionmods. Credit: MADE BY SHADOW XAVIER.

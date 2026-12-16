@@ -12,12 +12,12 @@ def nativeLibs = new File(forkRoot, 'build/android/jniLibs')
 def sdlJava = new File(forkRoot, 'build/rexglue-sdk/thirdparty/sdl3/android-project/app/src/main/java')
 
 android {
-    namespace 'com.fightnight4.volvisionmods'
+    namespace 'com.fnr4.volvisionmods'
     compileSdk 35
     ndkPath new File(forkRoot, 'build/android/android-ndk-r27c').absolutePath
 
     defaultConfig {
-        applicationId 'com.fightnight4.volvisionmods'
+        applicationId 'com.fnr4.volvisionmods'
         minSdk 33
         targetSdk 34
         versionCode 110
