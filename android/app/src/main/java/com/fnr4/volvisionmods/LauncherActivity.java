@@ -43,7 +43,6 @@ public final class LauncherActivity extends Activity {
         getWindow().getAttributes().layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setDecorFitsSystemWindows(false);
-        hideBars();
 
         web = new WebView(this);
         web.setBackgroundColor(Color.BLACK);
@@ -66,12 +65,16 @@ public final class LauncherActivity extends Activity {
         bridge = new LauncherBridge(this, web);
         web.addJavascriptInterface(bridge, "Android");
         setContentView(web);
+        hideBars();
         web.setOnApplyWindowInsetsListener((v, insets) -> insets);
         web.loadUrl("file:///android_asset/launcher/index.html");
     }
 
     private void hideBars() {
-        WindowInsetsController c = getWindow().getInsetsController();
+        if (web == null && getWindow().peekDecorView() == null) {
+            return;
+        }
+        WindowInsetsController c = getWindow().getDecorView().getWindowInsetsController();
         if (c != null) {
             c.hide(WindowInsets.Type.systemBars());
             c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
