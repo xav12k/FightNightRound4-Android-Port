@@ -127,13 +127,22 @@ body.pushing #cap{opacity:0;transform:translateY(20px)}
 .vl{font:800 19px Roboto;color:var(--go);text-align:right;display:flex;gap:10px;align-items:center;white-space:nowrap}.vl i{font-style:normal;color:#888;font-size:22px}
 .mg{margin:6px;padding:12px 14px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.15);font:600 12px/1.7 var(--mono);color:#ddd}
 .rw .n{font-style:normal}
-#credits{position:absolute;right:30px;top:50px;width:196px;padding:8px 8px 6px;border-radius:12px;background:rgba(14,32,66,.78);border:1px solid rgba(255,255,255,.12);animation:up .6s .5s both}
-#credits .ct{font:700 12px Roboto;color:#fff;margin:0 0 6px 4px}
-#credits .cr{display:flex;align-items:center;gap:8px;padding:4px 6px;margin-bottom:4px;border-radius:9px;background:rgba(40,70,125,.55)}
-#credits img{width:28px;height:28px;border-radius:50%;flex:none}
-#credits b{display:block;font:700 10px/1.2 Roboto;color:#fff}
-#credits span{display:flex;align-items:center;gap:4px;font:500 9px Roboto;color:#a9b8d8;margin-top:2px}
-#credits svg.yt{width:16px;height:11px}#credits svg.tg{width:12px;height:12px}
+
+#credits{position:absolute;z-index:5;animation:up .6s .5s both;font-family:Roboto,Arial,Helvetica,sans-serif}
+#credits *{box-sizing:border-box;font-family:Roboto,Arial,Helvetica,sans-serif}
+#credits .cr{display:flex;align-items:center;position:relative}
+#credits .cr img{width:30px;height:30px;border-radius:50%;flex:none;border:2px solid #F2C14E}
+#credits b{display:block;color:#fff;white-space:nowrap}
+#credits .pl{display:flex;align-items:center;gap:4px;font-family:var(--mono);font-weight:800;text-transform:uppercase}
+#credits svg.yt{width:14px;height:10px}#credits svg.tgi{width:11px;height:11px}
+#credits .ct{display:none}
+/* I: neon glass */
+#credits[data-v="I"]{right:24px;top:50px;width:196px}
+#credits[data-v="I"] .cr{margin:0 0 10px;padding:6px 8px 6px 28px;background:rgba(255,255,255,.1);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.2);border-radius:10px;box-shadow:0 0 14px rgba(255,43,69,.55),inset 0 -2px 0 #ff2b45}
+#credits[data-v="I"] .cr.tele{box-shadow:0 0 14px rgba(42,171,238,.55),inset 0 -2px 0 #2aabee}
+#credits[data-v="I"] img{position:absolute;left:-14px;top:50%;margin-top:-17px;width:34px;height:34px;box-shadow:0 0 10px rgba(242,193,78,.6)}
+#credits[data-v="I"] b{font-weight:800;font-size:10px;line-height:1.2}
+#credits[data-v="I"] .pl{font-size:7px;color:#cfd8ee;margin-top:2px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}
 </style></head><body>
 <div id="s">
@@ -145,11 +154,11 @@ body.pushing #cap{opacity:0;transform:translateY(20px)}
   <div id="fly"><div id="cap"></div><div id="row"></div></div>
   <div id="ttl"></div>
   <div id="hint" class="k">◀▶ BROWSE · Ⓐ OPEN · Ⓑ QUIT</div><div id="cred">MADE BY SHADOW XAVIER<br>POWERED BY REXGLUE SDK · PERFORMANCE PATCHES BY ZORCERER</div>
-  <div id="credits"><div class="ct">Credits</div>
-    <div class="cr"><img src="images/cr_xav.jpg" alt=""><div><b>Xav "Shaddowxavier"</b><span><svg class="yt" viewBox="0 0 20 14"><rect width="20" height="14" rx="4" fill="#f00"/><path d="M8 4l5 3-5 3z" fill="#fff"/></svg>YouTube</span></div></div>
-    <div class="cr"><img src="images/cr_volyre.jpg" alt=""><div><b>Volyre Technologies</b><span><svg class="yt" viewBox="0 0 20 14"><rect width="20" height="14" rx="4" fill="#f00"/><path d="M8 4l5 3-5 3z" fill="#fff"/></svg>YouTube</span></div></div>
-    <div class="cr"><img src="images/cr_xav.jpg" alt=""><div><b>Xavier Gaming Emulation</b><span><svg class="tg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="10" fill="#2aabee"/><path d="M4.5 9.7l10-4c.5-.2.9.1.8.8l-1.700 8c-.1.600-.5.700-.9.400l-2.500-1.800-1.200 1.200c-.1.100-.3.200-.5.200l.2-2.600 4.700-4.200c.2-.2 0-.3-.3-.1L7 11.200l-2.500-.8c-.5-.2-.5-.5.100-.7z" fill="#fff"/></svg>Telegram</span></div></div>
-    <div class="cr"><img src="images/cr_xav.jpg" alt=""><div><b>Android Ports Community</b><span><svg class="tg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="10" fill="#2aabee"/><path d="M4.5 9.7l10-4c.5-.2.9.1.8.8l-1.700 8c-.1.600-.5.700-.9.400l-2.500-1.800-1.200 1.200c-.1.100-.3.200-.5.200l.2-2.600 4.700-4.200c.2-.2 0-.3-.3-.1L7 11.200l-2.500-.8c-.5-.2-.5-.5.100-.7z" fill="#fff"/></svg>Telegram</span></div></div>
+  <div id="credits" data-v="I">
+    <div class="cr"><img src="images/cr_xav.jpg" alt=""><div><b>Xav "Shaddowxavier"</b><span class="pl"><svg class="yt" viewBox="0 0 20 14"><rect width="20" height="14" rx="4" fill="#f00"/><path d="M8 4l5 3-5 3z" fill="#fff"/></svg>YouTube</span></div></div>
+    <div class="cr"><img src="images/cr_volyre.jpg" alt=""><div><b>Volyre Technologies</b><span class="pl"><svg class="yt" viewBox="0 0 20 14"><rect width="20" height="14" rx="4" fill="#f00"/><path d="M8 4l5 3-5 3z" fill="#fff"/></svg>YouTube</span></div></div>
+    <div class="cr tele"><img src="images/cr_xav.jpg" alt=""><div><b>Xavier Gaming Emulation</b><span class="pl"><svg class="tgi" viewBox="0 0 20 20"><circle cx="10" cy="10" r="10" fill="#2aabee"/><path d="M4.5 9.7l10-4c.5-.2.9.1.8.8l-1.700 8c-.1.600-.5.700-.9.400l-2.500-1.800-1.200 1.200c-.1.100-.3.200-.5.200l.2-2.600 4.700-4.200c.2-.2 0-.3-.3-.1L7 11.200l-2.500-.8c-.5-.2-.5-.5.100-.7z" fill="#fff"/></svg>Telegram</span></div></div>
+    <div class="cr tele"><img src="images/cr_xav.jpg" alt=""><div><b>Android Ports Community</b><span class="pl"><svg class="tgi" viewBox="0 0 20 20"><circle cx="10" cy="10" r="10" fill="#2aabee"/><path d="M4.5 9.7l10-4c.5-.2.9.1.8.8l-1.700 8c-.1.600-.5.700-.9.400l-2.500-1.800-1.200 1.200c-.1.100-.3.200-.5.200l.2-2.600 4.700-4.200c.2-.2 0-.3-.3-.1L7 11.200l-2.500-.8c-.5-.2-.5-.5.100-.7z" fill="#fff"/></svg>Telegram</span></div></div>
   </div>
   <div id="pn"></div>
   <div id="ed"><div class="edbg"></div><div class="grid"></div><div id="edbtns"></div>
