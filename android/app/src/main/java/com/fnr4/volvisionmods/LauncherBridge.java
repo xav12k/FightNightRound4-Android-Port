@@ -607,6 +607,9 @@ final class LauncherBridge {
                 GameSettings.set(activity, GameSettings.AUDIO_CHANNELS,
                         value.equals("surround") ? 6 : value.equals("auto") ? 0 : 2);
                 break;
+            case "audioPrio":
+                LauncherSettings.put(activity, "audioPrio", value);
+                break;
             case "audioPace":
                 GameSettings.setFlag(activity, GameSettings.AUDIO_PACED, Boolean.parseBoolean(value));
                 break;

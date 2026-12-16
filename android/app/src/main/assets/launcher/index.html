@@ -192,7 +192,7 @@ function stageXY(e){ const r=$('s').getBoundingClientRect(); return {x:(e.client
 
 /* ======================= state ======================= */
 const DEF={preset:'balanced',fps:30,res:'1280x720',upscale:'fsr-sharp',queue:2,texRead:'careful',turnip:'auto',fpsMeter:false,perfHints:true,
-  audioOut:'aaudio',audioBuf:43,audioMode:'stereo',audioPace:true,audioLowLat:false,volume:80,keepAwake:true,touch:'always',vibration:true,tsize:100,topacity:85,recordAudio:'off',profiler:false,lang:'English',driver:'system',autoBackup:true,
+  audioOut:'aaudio',audioBuf:43,audioMode:'stereo',audioPace:true,audioPrio:true,audioLowLat:false,volume:80,keepAwake:true,touch:'always',vibration:true,tsize:100,topacity:85,recordAudio:'off',profiler:false,lang:'English',driver:'system',autoBackup:true,
   cStamina:false,cGloves:false,cHeal:false,cCuts:false,cSlow:false,cPower:false};
 const PRESETS={fast:{res:'960x540',fps:30,upscale:'fsr-sharp',queue:2,profiler:false,fpsMeter:false,audioPace:true,audioLowLat:false},balanced:{res:'1280x720',fps:30,upscale:'fsr-sharp',queue:2}};
 let ST=Object.assign({},DEF,J(LS('fn_settings'),{}));
@@ -267,6 +267,7 @@ const PAGES={
    selr('audioBuf','Audio buffer','',[O(21,'21 ms','Lowest delay, may crackle'),O(32,'32 ms','Low delay'),O(43,'43 ms','Default'),O(64,'64 ms','Safer, more delay'),O(86,'86 ms','Safest, most delay')]),
    selr('audioMode','Sound mode','',[O('stereo','Stereo','Default · phone speakers, headphones'),O('surround','Surround 5.1','Home theater / Bluetooth soundbar'),O('auto','Auto','Let the device decide')]),
    tog('audioPace','Smooth audio pacing','Turn off if sound stutters or gets cut'),
+   tog('audioPrio','Audio priority boost','Runs the sound threads first · less crackling'),
    tog('audioLowLat','Low-latency mode','Less delay, but may crackle'),
    sld('volume','Volume','game sound',0,100,5,v=>v+'%'),
    tog('keepAwake','Keep screen on','while playing'),

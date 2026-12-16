@@ -290,6 +290,7 @@ public class GameActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        AudioPriority.start(this);
         if (framePerformance != null) {
             framePerformance.start();
         }
@@ -311,6 +312,7 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        AudioPriority.stop();
         if (framePerformance != null) {
             framePerformance.stop();
             framePerformance = null;
