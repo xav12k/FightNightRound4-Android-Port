@@ -89,6 +89,7 @@ The Android version (`scripts/build-android.sh`, `android/`) additionally uses:
 | Android SDK, NDK and Gradle by Google | [Android SDK License](https://developer.android.com/studio/terms), Apache-2.0 | Build tools, installed into `build/android` by `scripts/install-android-sdk.sh`; the NDK's `libc++_shared.so` (Apache-2.0 with LLVM exception) is shipped in the APK |
 | SDL's Android activity (`org.libsdl.app`) | Zlib | Compiled into the APK from the SDL checkout the SDK uses |
 | [FidelityFX](https://github.com/GPUOpen-Effects) CAS and FSR 1 by AMD | MIT | Output scaling (`present_effect`); the compiled shaders are part of the SDK and enabled by `patches/rexglue-sdk-fsr1.patch` |
+| [Fight Night Round 3 Recomp](https://github.com/djultra64/Fight-Night-Round-3-Recomp) by djultra64 | BSD-3-Clause | Vulkan synchronisation, resource-lifetime and XMA audio fixes in `patches/fnr3/` (licence copy: `patches/fnr3/LICENSE-FNR3-Recomp.txt`) |
 
 ## Game data
 

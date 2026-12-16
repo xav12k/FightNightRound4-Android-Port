@@ -76,6 +76,16 @@ if git -C "$SDK_SRC" apply --check "$ROOT/patches/rexglue-sdk-android-perf-defau
     step "Applying patches/rexglue-sdk-android-perf-defaults.patch"
     git -C "$SDK_SRC" apply "$ROOT/patches/rexglue-sdk-android-perf-defaults.patch"
 fi
+# Stability fixes (Vulkan synchronisation and resource lifetime, XMA audio decoding) from
+# Fight Night Round 3 Recomp by djultra64 (BSD-3-Clause). Each one is skipped if it does not apply.
+for p in "$ROOT"/patches/fnr3/rexglue-sdk-*.patch; do
+    if git -C "$SDK_SRC" apply --check "$p" 2>/dev/null; then
+        step "Applying patches/fnr3/$(basename "$p")"
+        git -C "$SDK_SRC" apply "$p"
+    else
+        echo "Skipping patches/fnr3/$(basename "$p") (does not apply)"
+    fi
+done
 
 if [ ! -f "$ADRENOTOOLS/CMakeLists.txt" ]; then
     step "Fetching libadrenotools"
