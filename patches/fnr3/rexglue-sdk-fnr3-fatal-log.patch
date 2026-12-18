@@ -1,0 +1,40 @@
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 5f10ae5..325be0f 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -226,7 +226,7 @@ void GraphicsSystem::Shutdown() {
+   provider_.reset();
+ }
+ 
+-void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_responsible) {
++void GraphicsSystem::OnHostGpuLossFromAnyThread(bool is_responsible) {
+   // TODO(Triang3l): Somehow gain exclusive ownership of the Provider (may be
+   // used by the command processor, the presenter, and possibly anything else,
+   // it's considered free-threaded, except for lifetime management which will be
+@@ -240,6 +240,9 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
+   if (host_gpu_loss_reported_.test_and_set(std::memory_order_relaxed)) {
+     return;
+   }
++  // FatalError only reaches stderr, which a windowed game does not have.
++  REXGPU_CRITICAL("Graphics device lost, closing the game (reported by {})",
++                  is_responsible ? "the failed operation" : "another user of the device");
+   rex::FatalError("Graphics device lost (probably due to an internal error)");
+ }
+ 
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 7360ed9..3c8d436 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -277,8 +277,11 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfigFromCVar() {
+ namespace rex {
+ namespace ui {
+ 
+-void Presenter::FatalErrorHostGpuLossCallback([[maybe_unused]] bool is_responsible,
++void Presenter::FatalErrorHostGpuLossCallback(bool is_responsible,
+                                               [[maybe_unused]] bool statically_from_ui_thread) {
++  // FatalError only reaches stderr, which a windowed game does not have.
++  REXLOG_CRITICAL("Presenter: graphics device lost, closing the game (reported by {})",
++                  is_responsible ? "the failed operation" : "another user of the device");
+   rex::FatalError("Graphics device lost (probably due to an internal error)");
+ }
+ 
